@@ -55,6 +55,7 @@ from vllm.model_executor.layers.linear_attention.replayssm.state import (
     ReplaySSMLayerState,
 )
 from vllm.model_executor.layers.mamba.abstract import (
+    get_mamba_num_speculative_blocks,
     get_mamba_prefill_checkpoint_alignment,
     get_mamba_prefill_checkpoint_grid,
 )
@@ -1002,10 +1003,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         compilation_config.static_forward_context[prefix] = self
 
     def _select_conv1d_kernels(self, vllm_config: VllmConfig) -> None:
-        """Select the conv1d kernels wherever `_forward_core` runs, and register
-        the prefill kernel's warmup for this layer's conv. Where a fused op does
-        the conv instead (CPU with BF16, XPU's SYCL backend), a requested conv1d
-        backend is logged as unused."""
+        """Select the conv1d kernels wherever `_forward_core` runs. Where a fused
+        op does the conv instead (CPU with BF16, XPU's SYCL backend), a requested
+        conv1d backend is logged as unused."""
         runs_forward_core = True
         if current_platform.is_cpu():
             from vllm.model_executor.layers.mamba.ops.cpu.gdn_attention import (
@@ -1047,34 +1047,40 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.conv_decode_kernel = select_conv1d_decode_kernel(
             vllm_config, spec, width=self.conv_kernel_size, activation=self.activation
         )
-        if spec is None:
+
+    def register_warmups(self) -> None:
+        if self.model_config is None or self.conv_prefill_kernel is None:
             return
-        dim_first = is_conv_state_dim_first()
-        conv_dim, conv_state_len = spec.shapes[0][:: 1 if dim_first else -1]
+        conv_state = self.kv_cache[0]
+        if not is_conv_state_dim_first():
+            conv_state = conv_state.transpose(-1, -2)
         # `_forward_core` gets the q/k/v rows as a view of the q/k/v/z
-        # projection (flat layout) or concatenated (interleaved layout);
-        # splitting off speculative rows copies them.
+        # projection (flat layout) or concatenated (interleaved layout), and the
+        # prefills' slots as a column of the builder's slot table. Splitting off
+        # speculative rows copies both.
         qkv_stride = self.conv_dim // self.tp_size
         x_row_strides = {
             qkv_stride
             if self.gqa_interleaved_layout
             else self.in_proj_qkvz.output_size_per_partition
         }
+        state_indices_strides = {1 + get_mamba_num_speculative_blocks(self.vllm_config)}
         if self.num_spec:
             x_row_strides.add(qkv_stride)
+            state_indices_strides.add(1)
         conv_bias = self.conv1d.bias
+        scheduler_config = self.vllm_config.scheduler_config
         for x_row_stride in sorted(x_row_strides):
             self.conv_prefill_kernel.register_warmup(
-                dim=conv_dim,
-                state_len=conv_state_len,
-                dim_first=dim_first,
+                conv_state=conv_state,
                 x_row_stride=x_row_stride,
                 weight_dtype=self.conv1d.weight.dtype,
                 bias_dtype=None if conv_bias is None else conv_bias.dtype,
-                max_num_seqs=vllm_config.scheduler_config.max_num_seqs,
-                max_num_batched_tokens=(
-                    vllm_config.scheduler_config.max_num_batched_tokens
-                ),
+                width=self.conv_kernel_size,
+                activation=self.activation,
+                state_indices_strides=tuple(sorted(state_indices_strides)),
+                max_num_seqs=scheduler_config.max_num_seqs,
+                max_num_batched_tokens=scheduler_config.max_num_batched_tokens,
             )
 
     @property

@@ -11,7 +11,6 @@ import vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mt
 from vllm.model_executor.warmup.qwen_triton_warmup import (
     _FLA_POST_CONV_WARMUP_LENGTHS,
     _QwenGDNWarmupConfig,
-    _warm_causal_conv1d_fwd_kernel,
     _warm_fused_gdn_decode_post_conv_mtp_kernel,
     _warm_fused_post_conv_kernel,
     _warm_gated_rms_norm_kernel,
@@ -56,7 +55,6 @@ def test_qwen_gdn_prefill_warmup_kernels_compile_on_gpu() -> None:
     _warm_gated_rms_norm_kernel(
         device, config, max_num_tokens=16, x_dtype=config.conv_dtype
     )
-    _warm_causal_conv1d_fwd_kernel(device, config)
     _warm_fused_post_conv_kernel(device, config)
     _warm_state_gather_scatter_kernels(device, config)
     assert _FLA_POST_CONV_WARMUP_LENGTHS == (1, 2, 16)

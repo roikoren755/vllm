@@ -8,9 +8,6 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.logger import init_logger
-from vllm.model_executor.layers.linear_attention.conv1d.prefill.triton import (
-    TritonConv1dPrefillKernel,
-)
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
@@ -52,8 +49,6 @@ class _QwenGDNWarmupConfig:
     state_stride_token: int
     state_dtype: torch.dtype
     fused_spec_decode: bool = False
-    # Whether the layers' conv1d prefill kernel is Triton's `causal_conv1d_fn`.
-    triton_conv_prefill: bool = True
     # The FlashInfer prefill takes exp(g) straight from fused_post_conv_prep.
     post_conv_g_exp: bool = False
 
@@ -149,9 +144,6 @@ def _qwen_gdn_warmup_config(
                 getattr(layer, "enable_fused_gdn_spec_decode", False)
             ),
             post_conv_g_exp=getattr(layer, "gdn_prefill_backend", None) == "flashinfer",
-            triton_conv_prefill=(
-                getattr(layer, "conv_prefill_kernel", None) is TritonConv1dPrefillKernel
-            ),
         )
 
     if found_layer:
@@ -184,43 +176,6 @@ def _warm_gated_rms_norm_kernel(
         norm_before_gate=config.norm_before_gate,
         is_rms_norm=True,
         activation=config.norm_activation,
-    )
-
-
-def _warm_causal_conv1d_fwd_kernel(
-    device: torch.device, config: _QwenGDNWarmupConfig
-) -> None:
-    from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
-        causal_conv1d_fn,
-    )
-    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
-
-    x_storage = torch.empty(
-        (1, config.conv_dim), dtype=config.conv_dtype, device=device
-    )
-    x = x_storage.t()
-    weight = torch.empty(
-        (config.conv_dim, config.conv_kernel_size),
-        dtype=config.conv_dtype,
-        device=device,
-    )
-    cache_indices = torch.full((1,), NULL_BLOCK_ID, dtype=torch.int32, device=device)
-    has_initial_state = torch.empty(1, dtype=torch.bool, device=device)
-    query_start_loc = torch.tensor([0, 1], dtype=torch.int32, device=device)
-
-    causal_conv1d_fn(
-        x,
-        weight,
-        None,
-        config.conv_state,
-        query_start_loc,
-        cache_indices=cache_indices,
-        has_initial_state=has_initial_state,
-        activation="silu",
-        pad_slot_id=PAD_SLOT_ID,
-        null_block_id=NULL_BLOCK_ID,
-        metadata=None,
-        validate_data=False,
     )
 
 
@@ -423,8 +378,6 @@ def qwen_triton_warmup(
 
     max_num_tokens = max(1, int(runner.max_num_tokens))
     _warm_gated_rms_norm_kernel(device, gdn_config, max_num_tokens, model_config.dtype)
-    if gdn_config.triton_conv_prefill:
-        _warm_causal_conv1d_fwd_kernel(device, gdn_config)
     _warm_fused_post_conv_kernel(device, gdn_config)
     # Pooling only runs full prefills; the decode update kernel is unused.
     if not runner.is_pooling_model:
