@@ -135,6 +135,13 @@ def is_arm_bf16() -> bool:
     )
 
 
+def cpu_gdn_runs_forward_core(dtype: torch.dtype) -> bool:
+    """Whether the CPU GDN op hands activations of this dtype to the layer's
+    `_forward_core` (FP16 with triton-cpu) instead of its own C++ kernels,
+    which do their own conv."""
+    return dtype == torch.float16 and HAS_TRITON
+
+
 def cpu_gdn_attention_core(
     mixed_qkv: torch.Tensor,
     b: torch.Tensor,
@@ -161,8 +168,9 @@ def cpu_gdn_attention_core(
 
     # The C++ GDN kernels are BF16-only. fp16 uses the Triton/FLA path in
     # ``layer._forward_core`` (triton 3.x CPU). Convolution on that path is
-    # the PyTorch CPU conv; the chunk and decode recurrences are Triton.
-    if mixed_qkv.dtype == torch.float16 and HAS_TRITON:
+    # the layer's CPU conv1d kernels; the chunk and decode recurrences are
+    # Triton.
+    if cpu_gdn_runs_forward_core(mixed_qkv.dtype):
         logger.info_once(
             "Routing CPU GDN attention to the Triton/FLA path (dtype=%s).",
             mixed_qkv.dtype,

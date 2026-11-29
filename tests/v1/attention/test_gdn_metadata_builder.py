@@ -18,6 +18,15 @@ from tests.v1.attention.utils import (
 )
 from vllm.config import SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.layers.linear_attention.conv1d.decode.flashinfer import (
+    FlashInferConv1dDecodeKernel,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.decode.triton import (
+    TritonConv1dDecodeKernel,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.prefill.triton import (
+    TritonConv1dPrefillKernel,
+)
 from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import (
@@ -27,7 +36,10 @@ from vllm.v1.attention.backends.gdn_attn import (
     build_flashinfer_kda_checkpoint_plan,
     plan_flashinfer_checkpoints,
 )
-from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
+from vllm.v1.attention.backends.utils import (
+    NULL_BLOCK_ID,
+    mamba_get_block_table_tensor,
+)
 from vllm.v1.kv_cache_interface import MambaSpec
 
 BLOCK_SIZE = 16
@@ -155,8 +167,11 @@ def _create_gdn_builder(
     num_speculative_tokens: int = 0,
     full_cuda_graph: bool = False,
     adaptive_verification: bool = False,
+    conv_kernels: tuple[type, type] | None = None,
 ) -> GDNAttentionMetadataBuilder:
-    """Create a GDNAttentionMetadataBuilder with minimal config."""
+    """Create a GDNAttentionMetadataBuilder with minimal config; with
+    `conv_kernels`, its layer selected these conv1d prefill and decode
+    kernels."""
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B",
         block_size=BLOCK_SIZE,
@@ -169,6 +184,14 @@ def _create_gdn_builder(
             method="ngram",
             num_speculative_tokens=num_speculative_tokens,
             enable_adaptive_verification=adaptive_verification,
+        )
+    if conv_kernels is not None:
+        register_mamba_layers(
+            vllm_config,
+            ["layer.0"],
+            None,
+            conv_prefill_kernel=conv_kernels[0],
+            conv_decode_kernel=conv_kernels[1],
         )
     mamba_spec = MambaSpec(
         block_size=BLOCK_SIZE,
@@ -250,7 +273,11 @@ def test_update_block_table_matches_build(
     """update_block_table() on another group's metadata matches build()."""
     batch = BatchSpec(seq_lens=test_case.seq_lens, query_lens=test_case.query_lens)
     src, dst, ref = (
-        _create_gdn_builder(test_case.num_speculative_tokens, full_cuda_graph)
+        _create_gdn_builder(
+            test_case.num_speculative_tokens,
+            full_cuda_graph,
+            conv_kernels=(TritonConv1dPrefillKernel, FlashInferConv1dDecodeKernel),
+        )
         for _ in range(3)
     )
     for builder in (src, dst, ref):
@@ -277,9 +304,32 @@ def test_update_block_table_matches_build(
     )
     source_indices = [getattr(source, f) for f in fields]
     source_indices = [t if t is None else t.clone() for t in source_indices]
+    source_decode_slots = (
+        None
+        if source.conv1d_decode is None
+        else source.conv1d_decode.state_indices.clone()
+    )
     meta = dst.update_block_table(
         source, common.block_table_tensor, common.slot_mapping
     )
+
+    for conv in ("conv1d_prefill", "conv1d_decode"):
+        actual, want = getattr(meta, conv), getattr(expected, conv)
+        assert (actual is None) == (want is None)
+        if actual is not None:
+            torch.testing.assert_close(actual.state_indices, want.state_indices)
+    if source_decode_slots is not None:
+        # This group's decode slots land in its own buffer, if a graph reads it.
+        assert source.conv1d_decode is not None and meta.conv1d_decode is not None
+        torch.testing.assert_close(
+            source.conv1d_decode.state_indices, source_decode_slots
+        )
+        if full_cuda_graph and meta.num_prefills == 0:
+            assert dst.conv_decode_buffers is not None
+            assert (
+                meta.conv1d_decode.state_indices.data_ptr()
+                == dst.conv_decode_buffers.data_ptr()
+            )
 
     for field, source_index in zip(fields, source_indices):
         actual = getattr(meta, field)
@@ -524,8 +574,6 @@ def test_checkpoint_metadata_preserves_non_spec_order(
     num_spec, prefix_match_unit, expected_offset
 ):
     """Only eligible non-spec rows get a checkpoint in their reserved page."""
-    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-
     builder, common, kwargs = _create_checkpoint_builder_and_batch(
         num_spec, prefix_match_unit
     )
@@ -827,3 +875,104 @@ def test_flashinfer_kda_prefill_warmup_keys():
         Key(-5.0, torch.bfloat16, False, False),
         Key(-5.0, torch.bfloat16, False, True),
     ]
+
+
+TRITON_CONV = (TritonConv1dPrefillKernel, TritonConv1dDecodeKernel)
+
+
+@pytest.mark.parametrize(
+    "test_case", GDN_BUILD_TEST_CASES.values(), ids=GDN_BUILD_TEST_CASES.keys()
+)
+def test_gdn_build_conv1d_metadata(test_case: GDNBuildTestCase):
+    """The prefill kernel gets every non-speculative row (prefills and the
+    decodes that run with them, zero-length padding included, as the Triton
+    conv got them before); the decode kernel gets the speculative rows, or the
+    decodes of a step without prefills."""
+    builder = _create_gdn_builder(
+        test_case.num_speculative_tokens, conv_kernels=TRITON_CONV
+    )
+    batch = BatchSpec(seq_lens=test_case.seq_lens, query_lens=test_case.query_lens)
+    meta = _build(builder, batch, test_case.num_decode_draft_tokens)
+
+    prefill = meta.conv1d_prefill
+    assert (prefill is None) == (meta.num_prefills == 0)
+    if prefill is not None:
+        torch.testing.assert_close(
+            prefill.query_start_loc, meta.non_spec_query_start_loc
+        )
+        torch.testing.assert_close(
+            prefill.state_indices, meta.non_spec_state_indices_tensor
+        )
+        torch.testing.assert_close(prefill.has_initial_state, meta.has_initial_state)
+
+    decode = meta.conv1d_decode
+    if meta.spec_sequence_masks is not None:
+        assert decode is not None and meta.spec_state_indices_tensor is not None
+        torch.testing.assert_close(
+            decode.state_indices, meta.spec_state_indices_tensor[:, 0]
+        )
+        assert decode.query_start_loc is meta.spec_query_start_loc
+        assert decode.num_accepted_tokens is meta.num_accepted_tokens
+    elif meta.num_prefills == 0 and meta.num_decodes > 0:
+        assert decode is not None and meta.non_spec_state_indices_tensor is not None
+        torch.testing.assert_close(
+            decode.state_indices,
+            meta.non_spec_state_indices_tensor[: meta.num_actual_tokens],
+        )
+        assert decode.query_start_loc is None
+        assert decode.num_accepted_tokens is None
+    else:
+        assert decode is None
+
+
+@pytest.mark.parametrize("num_spec", [0, 3])
+def test_gdn_conv1d_decode_writes_persistent_buffer(num_spec: int):
+    """Under full CUDA graphs the decode slots go into the buffer the graph
+    reads, every captured row included: a padded row gets FlashInfer's skip
+    slot (-1), never a stale slot from an earlier step."""
+    builder = _create_gdn_builder(
+        num_spec,
+        full_cuda_graph=True,
+        conv_kernels=(TritonConv1dPrefillKernel, FlashInferConv1dDecodeKernel),
+    )
+    if num_spec:
+        # Two speculative rows padded with a zero-length row.
+        batch = BatchSpec(seq_lens=[80, 96, 0], query_lens=[4, 4, 0])
+        common = _common_attn_metadata(builder, batch)
+        block_table = common.block_table_tensor.clone()
+        # Whole rows: with prefix caching the state block is the last one.
+        block_table[0], block_table[1] = 7, 9
+        meta = _build(builder, batch, [num_spec, num_spec, -1], block_table)
+        expected = [7, 9, -1]
+    else:
+        # Two decodes padded with two null-block rows, as a graph replays them.
+        batch = BatchSpec(seq_lens=[80, 96, 0, 0], query_lens=[1, 1, 0, 0])
+        common = _common_attn_metadata(builder, batch)
+        block_table = common.block_table_tensor.clone()
+        block_table[0], block_table[1] = 7, 9
+        block_table[2:] = NULL_BLOCK_ID
+        common = common.replace(block_table_tensor=block_table, num_actual_tokens=4)
+        meta = builder.build(0, common)
+        expected = [7, 9, -1, -1]
+
+    assert meta.conv1d_decode is not None and builder.conv_decode_buffers is not None
+    slots = meta.conv1d_decode.state_indices
+    assert slots.data_ptr() == builder.conv_decode_buffers.data_ptr()
+    assert slots.tolist() == expected
+
+
+def test_gdn_legacy_conv_fields_only_without_conv_kernels():
+    """The Triton chunk map is computed once per step: by the layers' prefill
+    kernel when they selected one, else by the builder for layers that still
+    call the conv themselves."""
+    batch = BatchSpec(seq_lens=[65, 50], query_lens=[1, 50])
+
+    with_kernels = _build(_create_gdn_builder(conv_kernels=TRITON_CONV), batch)
+    without_kernels = _build(_create_gdn_builder(), batch)
+
+    assert with_kernels.nums_dict is None
+    assert with_kernels.batch_ptr is None
+    assert with_kernels.token_chunk_offset_ptr is None
+    assert with_kernels.conv1d_prefill is not None
+    assert without_kernels.nums_dict is not None
+    assert without_kernels.conv1d_prefill is None

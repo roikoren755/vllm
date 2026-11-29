@@ -12,7 +12,11 @@ from tests.models.registry import HF_EXAMPLE_MODELS
 from tests.utils import multi_gpu_test
 from vllm import LLM
 from vllm.config import CUDAGraphMode
+from vllm.config.mamba import MambaBackendEnum
 from vllm.engine.arg_utils import EngineArgs
+from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+    QwenGatedDeltaNetAttention,
+)
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
@@ -1077,11 +1081,84 @@ def test_flashinfer_ssd_prefill_matches_triton_with_prefix_caching(
 
 
 def _prefix_cache_hits(llm: LLM) -> int:
+    return _counter(llm, "vllm:prefix_cache_hits")
+
+
+def _counter(llm: LLM, name: str) -> int:
     return sum(
         metric.value
         for metric in llm.get_metrics()
-        if isinstance(metric, Counter) and metric.name == "vllm:prefix_cache_hits"
+        if isinstance(metric, Counter) and metric.name == name
     )
+
+
+def _gdn_conv1d_kernels(model: torch.nn.Module) -> set[tuple[str, str]]:
+    return {
+        (module.conv_prefill_kernel.backend, module.conv_decode_kernel.backend)
+        for module in model.modules()
+        if isinstance(module, QwenGatedDeltaNetAttention)
+    }
+
+
+NGRAM_DRAFTS = {
+    "method": "ngram",
+    "num_speculative_tokens": 3,
+    "prompt_lookup_max": 4,
+    "prompt_lookup_min": 2,
+}
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100),
+    reason="FlashInfer conv1d needs SM10x",
+)
+@pytest.mark.parametrize(
+    "speculative_config", [None, NGRAM_DRAFTS], ids=["no_spec", "ngram"]
+)
+def test_gdn_flashinfer_conv1d_matches_triton(
+    vllm_runner, example_prompts, monkeypatch, speculative_config
+) -> None:
+    """Gated DeltaNet layers asked for FlashInfer's conv1d run it and match the
+    Triton conv, including prompts resumed from prefix-cache checkpoints and,
+    with drafts, speculative decoding next to chunked prefills."""
+    # In-process, so the selected conv1d kernels can be checked.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    max_tokens, num_logprobs = 32, 5
+    prompts = [APC_MULTIPLY_BY * prompt for prompt in example_prompts]
+    max_model_len = max(len(prompt) + max_tokens for prompt in prompts)
+    kwargs = _get_vllm_runner_params(
+        "vllm-project/Qwen3.5-0.8B-text-only", max_model_len
+    )
+    kwargs.update(speculative_config=speculative_config, disable_log_stats=False)
+
+    (baseline,), _ = _get_vLLM_output(
+        vllm_runner, kwargs, prompts, max_tokens, num_logprobs
+    )
+    kwargs.update(
+        enable_prefix_caching=True,
+        conv1d_prefill_backend="flashinfer",
+        conv1d_decode_backend="flashinfer",
+    )
+    with vllm_runner(**kwargs) as vllm_model:
+        flashinfer = MambaBackendEnum.FLASHINFER
+        assert vllm_model.apply_model(_gdn_conv1d_kernels) == [
+            {(flashinfer, flashinfer)}
+        ]
+        filled = vllm_model.generate_greedy_logprobs(prompts, max_tokens, num_logprobs)
+        hits_before = _prefix_cache_hits(vllm_model.llm)
+        cached = vllm_model.generate_greedy_logprobs(prompts, max_tokens, num_logprobs)
+        assert _prefix_cache_hits(vllm_model.llm) > hits_before
+        if speculative_config is not None:
+            accepted = _counter(vllm_model.llm, "vllm:spec_decode_num_accepted_tokens")
+            assert accepted > 0
+
+    for name, outputs in (("filled", filled), ("cached", cached)):
+        check_logprobs_close(
+            outputs_0_lst=baseline,
+            outputs_1_lst=outputs,
+            name_0="triton",
+            name_1=f"flashinfer_{name}",
+        )
 
 
 @pytest.fixture(scope="module")

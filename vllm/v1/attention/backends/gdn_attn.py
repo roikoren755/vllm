@@ -9,12 +9,20 @@ from typing import Literal
 import torch
 
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_layers_from_vllm_config
+from vllm.model_executor.layers.linear_attention.conv1d.decode.base import (
+    Conv1dDecodeMetadata,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.prefill.base import (
+    Conv1dPrefillMetadata,
+)
+from vllm.model_executor.layers.linear_attention.kernel import group_kernel
 from vllm.model_executor.layers.linear_attention.replayssm.plan import (
     ReplaySSMDecodePlan,
     get_replayssm_align_block_size,
 )
 from vllm.model_executor.layers.mamba.abstract import (
+    MambaBase,
     get_kv_cache_checkpoint_alignment,
     get_mamba_num_speculative_blocks,
 )
@@ -196,7 +204,13 @@ class GDNAttentionMetadata:
     prefill_has_initial_state: torch.Tensor | None = None
     aiter_prefill_metadata: object | None = None
 
-    # The following attributes are for triton implementation of causal_conv1d
+    # The non-speculative rows (prefills and the decodes that run with them)
+    # as the layers' conv1d prefill kernel reads them, and the speculative
+    # rows, or a prefill-free step's decodes, as their decode kernel does.
+    conv1d_prefill: Conv1dPrefillMetadata | None = None
+    conv1d_decode: Conv1dDecodeMetadata | None = None
+    # The Triton conv1d chunk map, for layers that call `causal_conv1d_fn`
+    # themselves instead of selecting conv1d kernels.
     nums_dict: dict | None = None
     batch_ptr: torch.Tensor | None = None
     token_chunk_offset_ptr: torch.Tensor | None = None
@@ -310,6 +324,25 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             self.decode_cudagraph_max_bs = min(
                 self.decode_cudagraph_max_bs,
                 self.compilation_config.max_cudagraph_capture_size,
+            )
+
+        # The conv1d kernels the group's layers selected, if they call the conv
+        # through them, and the decode kernel's persistent buffer.
+        layers = get_layers_from_vllm_config(
+            vllm_config,
+            MambaBase,  # type: ignore[type-abstract]
+            layer_names,
+        ).values()
+        self.conv_prefill_kernel = group_kernel(
+            [layer.conv_prefill_kernel for layer in layers]
+        )
+        self.conv_decode_kernel = group_kernel(
+            [layer.conv_decode_kernel for layer in layers]
+        )
+        self.conv_decode_buffers: torch.Tensor | None = None
+        if self.conv_decode_kernel is not None:
+            self.conv_decode_buffers = self.conv_decode_kernel.allocate_buffers(
+                vllm_config, kv_cache_spec, self.decode_cudagraph_max_bs, device
             )
 
         self.spec_state_indices_tensor: torch.Tensor = torch.empty(
@@ -697,12 +730,13 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             if spec_sequence_masks_cpu is not None:
                 has_initial_state = has_initial_state[~spec_sequence_masks_cpu]
                 assert non_spec_query_start_loc_cpu is not None
-            nums_dict, batch_ptr, token_chunk_offset_ptr = (
-                compute_causal_conv1d_metadata(
-                    non_spec_query_start_loc_cpu,
-                    device=query_start_loc.device,
+            if self.conv_prefill_kernel is None:
+                nums_dict, batch_ptr, token_chunk_offset_ptr = (
+                    compute_causal_conv1d_metadata(
+                        non_spec_query_start_loc_cpu,
+                        device=query_start_loc.device,
+                    )
                 )
-            )
             if spec_sequence_masks is None and num_decodes > 0:
                 prefill_has_initial_state = has_initial_state[num_decodes:]
             else:
@@ -777,9 +811,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         # metadata below is indexed by request.
         batch_size = m.num_reqs
 
-        if self._stage_spec_decode(
+        stage_spec = self._stage_spec_decode(
             num_prefills, num_decodes, num_spec_decodes, num_spec_decode_tokens
-        ):
+        )
+        if stage_spec:
             assert spec_sequence_masks is not None
             self.spec_state_indices_tensor[:num_spec_decodes].copy_(
                 spec_state_indices_tensor, non_blocking=True
@@ -819,7 +854,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             num_accepted_tokens = self.num_accepted_tokens[:batch_size]
             num_accepted_tokens[num_spec_decodes:].fill_(1)
 
-        if self._stage_decode(num_prefills, num_decodes, num_spec_decodes):
+        stage_decode = self._stage_decode(num_prefills, num_decodes, num_spec_decodes)
+        if stage_decode:
             self.non_spec_state_indices_tensor[:num_decodes].copy_(
                 non_spec_state_indices_tensor, non_blocking=True
             )
@@ -834,6 +870,42 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             non_spec_num_query_tokens = non_spec_query_start_loc[-1]  # type: ignore[index]
             non_spec_query_start_loc = self.non_spec_query_start_loc[: batch_size + 1]
             non_spec_query_start_loc[num_decodes + 1 :].fill_(non_spec_num_query_tokens)
+
+        # After the staging above, so a full CUDA graph's decode slots land in
+        # the persistent buffer it reads, padded rows included.
+        conv1d_prefill = conv1d_decode = None
+        if num_prefills > 0 and self.conv_prefill_kernel is not None:
+            assert non_spec_query_start_loc is not None
+            assert non_spec_query_start_loc_cpu is not None
+            assert non_spec_state_indices_tensor is not None
+            assert has_initial_state is not None
+            conv1d_prefill = self.conv_prefill_kernel.prepare_metadata(
+                non_spec_query_start_loc,
+                non_spec_query_start_loc_cpu,
+                non_spec_state_indices_tensor,
+                has_initial_state,
+            )
+        if self.conv_decode_kernel is not None:
+            # Non-speculative decodes never share a step with speculative
+            # rows; they run with the prefills then.
+            if spec_sequence_masks is not None:
+                assert spec_state_indices_tensor is not None
+                conv1d_decode = self.conv_decode_kernel.prepare_metadata(
+                    self.conv_decode_buffers,
+                    spec_state_indices_tensor[:, 0],
+                    spec_query_start_loc,
+                    num_accepted_tokens,
+                    stage_spec,
+                )
+            elif num_prefills == 0 and num_decodes > 0:
+                assert non_spec_state_indices_tensor is not None
+                conv1d_decode = self.conv_decode_kernel.prepare_metadata(
+                    self.conv_decode_buffers,
+                    non_spec_state_indices_tensor[: m.num_actual_tokens],
+                    None,
+                    None,
+                    stage_decode,
+                )
 
         attn_metadata = GDNAttentionMetadata(
             num_prefills=num_prefills,
@@ -866,6 +938,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             is_flush_d=is_flush_d,
             replayssm_seq_lens_d=replayssm_seq_lens_d,
             replayssm_align_block_size=replayssm_align_block_size,
+            conv1d_prefill=conv1d_prefill,
+            conv1d_decode=conv1d_decode,
             nums_dict=nums_dict,
             batch_ptr=batch_ptr,
             token_chunk_offset_ptr=token_chunk_offset_ptr,
@@ -929,9 +1003,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             spec_indices = blk_table[masks, : self.num_spec + 1]
             non_spec_indices = prefill_indices = blk_table[~masks, 0]
 
-        if self._stage_spec_decode(
+        stage_spec = self._stage_spec_decode(
             m.num_prefills, m.num_decodes, m.num_spec_decodes, m.num_spec_decode_tokens
-        ):
+        )
+        if stage_spec:
             assert m.spec_state_indices_tensor is not None
             batch_size = m.spec_state_indices_tensor.shape[0]
             self.spec_state_indices_tensor[: m.num_spec_decodes].copy_(
@@ -940,7 +1015,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             spec_indices = self.spec_state_indices_tensor[:batch_size]
             spec_indices[m.num_spec_decodes :].fill_(NULL_BLOCK_ID)
 
-        if self._stage_decode(m.num_prefills, m.num_decodes, m.num_spec_decodes):
+        stage_decode = self._stage_decode(
+            m.num_prefills, m.num_decodes, m.num_spec_decodes
+        )
+        if stage_decode:
             assert m.non_spec_state_indices_tensor is not None
             batch_size = m.non_spec_state_indices_tensor.shape[0]
             self.non_spec_state_indices_tensor[: m.num_decodes].copy_(
@@ -949,12 +1027,38 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             non_spec_indices = self.non_spec_state_indices_tensor[:batch_size]
             non_spec_indices[m.num_decodes :].fill_(NULL_BLOCK_ID)
 
+        # The conv kernels' rows are this group's slots for the source's rows;
+        # the decode slots go into this builder's own buffer.
+        conv1d_prefill = m.conv1d_prefill
+        if conv1d_prefill is not None:
+            assert self.conv_prefill_kernel is not None
+            assert non_spec_indices is not None
+            rows = conv1d_prefill.state_indices.shape[0]
+            conv1d_prefill = self.conv_prefill_kernel.with_state_indices(
+                conv1d_prefill, non_spec_indices[:rows]
+            )
+        conv1d_decode = m.conv1d_decode
+        if conv1d_decode is not None:
+            assert self.conv_decode_kernel is not None
+            rows = conv1d_decode.state_indices.shape[0]
+            if masks is None:
+                assert non_spec_indices is not None
+                slots, padded = non_spec_indices[:rows], stage_decode
+            else:
+                assert spec_indices is not None
+                slots, padded = spec_indices[:rows, 0], stage_spec
+            conv1d_decode = self.conv_decode_kernel.with_state_indices(
+                conv1d_decode, self.conv_decode_buffers, slots, padded
+            )
+
         return replace(
             m,
             spec_state_indices_tensor=spec_indices,
             non_spec_state_indices_tensor=non_spec_indices,
             prefill_state_indices=prefill_indices,
             checkpoint=checkpoint,
+            conv1d_prefill=conv1d_prefill,
+            conv1d_decode=conv1d_decode,
         )
 
     def build_for_cudagraph_capture(

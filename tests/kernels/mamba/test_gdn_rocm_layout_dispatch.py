@@ -22,6 +22,9 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from vllm.model_executor.layers.linear_attention.conv1d.decode.triton import (
+    TritonConv1dDecodeKernel,
+)
 from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -418,6 +421,7 @@ def test_fused_decode_matches_unfused(
             qkv_dim, device="cuda", dtype=torch.bfloat16
         ),
         use_replayssm=False,
+        conv_decode_kernel=TritonConv1dDecodeKernel,
     )
     for name in (
         "_forward_core_rocm",

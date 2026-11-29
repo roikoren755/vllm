@@ -1754,3 +1754,57 @@ def test_spec_decode_unpacked_conv_weight_stash():
     )
 
     torch.testing.assert_close(out_cpp, out_torch, atol=1e-2, rtol=1e-2)
+
+
+def _gdn_layer(vllm_config):
+    from transformers import Qwen3NextConfig
+
+    from tests.utils import init_test_distributed_environment
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        QwenGatedDeltaNetAttention,
+    )
+    from vllm.utils.network_utils import get_open_port
+
+    with set_current_vllm_config(vllm_config):
+        init_test_distributed_environment(1, 1, 0, str(get_open_port()))
+        return QwenGatedDeltaNetAttention(
+            Qwen3NextConfig(
+                hidden_size=64,
+                linear_num_key_heads=2,
+                linear_num_value_heads=4,
+                linear_key_head_dim=8,
+                linear_value_head_dim=8,
+            ),
+            vllm_config,
+            prefix="model.layers.0.linear_attn",
+        )
+
+
+def test_bf16_gdn_selects_no_conv1d_kernels():
+    """With BF16, CPU Gated DeltaNet runs a fused op that does its own conv
+    instead of `_forward_core`, so its layers select no conv1d kernels."""
+    from tests.v1.attention.utils import create_vllm_config
+
+    layer = _gdn_layer(create_vllm_config(dtype="bfloat16"))
+
+    assert layer.conv_prefill_kernel is None
+    assert layer.conv_decode_kernel is None
+
+
+@pytest.mark.parametrize("field", ["conv1d_prefill_backend", "conv1d_decode_backend"])
+def test_bf16_gdn_logs_an_unused_conv1d_backend(field, caplog_vllm, disable_log_dedup):
+    """A conv1d backend requested where the fused op does its own conv doesn't
+    fail startup: the layer still selects no kernels and logs that it won't
+    run."""
+    from tests.v1.attention.utils import create_vllm_config
+    from vllm.config.mamba import MambaBackendEnum
+
+    vllm_config = create_vllm_config(dtype="bfloat16")
+    setattr(vllm_config.mamba_config, field, MambaBackendEnum.TRITON)
+
+    layer = _gdn_layer(vllm_config)
+
+    assert layer.conv_prefill_kernel is None
+    assert layer.conv_decode_kernel is None
+    assert "won't run" in caplog_vllm.text

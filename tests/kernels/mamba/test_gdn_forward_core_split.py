@@ -20,7 +20,14 @@ from tests.v1.attention.utils import (
     create_vllm_config,
 )
 from vllm.config import set_current_vllm_config
+from vllm.config.mamba import MambaBackendEnum
 from vllm.forward_context import set_forward_context
+from vllm.model_executor.layers.linear_attention.conv1d.decode.flashinfer import (
+    FlashInferConv1dDecodeKernel,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.prefill.flashinfer import (
+    FlashInferConv1dPrefillKernel,
+)
 from vllm.model_executor.layers.mamba.gdn.olmo_gdn_linear_attn import (
     OlmoHybridGatedDeltaNetAttention,
 )
@@ -46,7 +53,7 @@ BLOCK_SIZE = 16
 PREFIX = "model.layers.0.linear_attn"
 
 
-def _make_vllm_config(model, backend):
+def _make_vllm_config(model, backend, conv1d_backend=None):
     cfg = create_vllm_config(
         model_name=(
             "Qwen/Qwen3.5-0.8B" if model == "qwen" else "allenai/Olmo-Hybrid-7B"
@@ -72,6 +79,8 @@ def _make_vllm_config(model, backend):
             else "triton"
         )
     cfg.additional_config = {"gdn_prefill_backend": backend}
+    cfg.mamba_config.conv1d_prefill_backend = conv1d_backend
+    cfg.mamba_config.conv1d_decode_backend = conv1d_backend
     return cfg
 
 
@@ -174,6 +183,39 @@ def test_forward_core_split_matches_unified(
         ],
         query_lens=[1] * num_decodes + list(prefill_lens),
     )
+    common = create_common_attn_metadata(
+        batch, BLOCK_SIZE, device, arange_block_indices=True
+    )
+    # Block zero is the null slot, not a live request's recurrent state.
+    common = common.replace(block_table_tensor=common.block_table_tensor + 1)
+    pool_size = int(common.block_table_tensor.max().item()) + 1
+    conv_state = (
+        torch.randn(pool_size, *conv_shape, dtype=torch.bfloat16, device=device) * 0.05
+    )
+    ssm_state = (
+        torch.randn(pool_size, *ssm_shape, dtype=state_dtype, device=device) * 0.05
+    )
+    a_log = torch.randn(hv, dtype=torch.float32, device=device) * 0.1
+    dt_bias = torch.randn_like(a_log) * 0.1
+    conv_weight = torch.randn(conv_dim, 1, 4, dtype=torch.bfloat16, device=device) * 0.1
+    mixed_qkv = (
+        torch.randn(
+            batch.compute_num_tokens(), conv_dim, dtype=torch.bfloat16, device=device
+        )
+        * 0.1
+    )
+    a = (
+        torch.randn(batch.compute_num_tokens(), hv, dtype=torch.bfloat16, device=device)
+        * 0.1
+    )
+    b = torch.randn_like(a) * 0.1
+    # The layers first: the builder reads their conv1d kernels.
+    split_layer = _build_layer(
+        cfg, model, conv_state.clone(), ssm_state.clone(), a_log, dt_bias, conv_weight
+    )
+    unified_layer = _build_layer(
+        cfg, model, conv_state.clone(), ssm_state.clone(), a_log, dt_bias, conv_weight
+    )
     builder = GDNAttentionMetadataBuilder(
         MambaSpec(
             block_size=BLOCK_SIZE,
@@ -184,11 +226,6 @@ def test_forward_core_split_matches_unified(
         cfg,
         device,
     )
-    common = create_common_attn_metadata(
-        batch, BLOCK_SIZE, device, arange_block_indices=True
-    )
-    # Block zero is the null slot, not a live request's recurrent state.
-    common = common.replace(block_table_tensor=common.block_table_tensor + 1)
     with set_current_vllm_config(cfg):
         meta_split = builder.build(0, common)
     if backend == "flashinfer":
@@ -221,34 +258,6 @@ def test_forward_core_split_matches_unified(
         prefill_state_indices=meta_split.non_spec_state_indices_tensor,
         prefill_has_initial_state=meta_split.has_initial_state,
     )
-    assert meta_split.non_spec_state_indices_tensor is not None
-    pool_size = int(meta_split.non_spec_state_indices_tensor.max().item()) + 1
-    conv_state = (
-        torch.randn(pool_size, *conv_shape, dtype=torch.bfloat16, device=device) * 0.05
-    )
-    ssm_state = (
-        torch.randn(pool_size, *ssm_shape, dtype=state_dtype, device=device) * 0.05
-    )
-    a_log = torch.randn(hv, dtype=torch.float32, device=device) * 0.1
-    dt_bias = torch.randn_like(a_log) * 0.1
-    conv_weight = torch.randn(conv_dim, 1, 4, dtype=torch.bfloat16, device=device) * 0.1
-    mixed_qkv = (
-        torch.randn(
-            batch.compute_num_tokens(), conv_dim, dtype=torch.bfloat16, device=device
-        )
-        * 0.1
-    )
-    a = (
-        torch.randn(batch.compute_num_tokens(), hv, dtype=torch.bfloat16, device=device)
-        * 0.1
-    )
-    b = torch.randn_like(a) * 0.1
-    split_layer = _build_layer(
-        cfg, model, conv_state.clone(), ssm_state.clone(), a_log, dt_bias, conv_weight
-    )
-    unified_layer = _build_layer(
-        cfg, model, conv_state.clone(), ssm_state.clone(), a_log, dt_bias, conv_weight
-    )
     out_split = _run_forward_core(split_layer, cfg, meta_split, mixed_qkv, b, a)
     out_unified = _run_forward_core(unified_layer, cfg, meta_unified, mixed_qkv, b, a)
     torch.testing.assert_close(
@@ -258,4 +267,100 @@ def test_forward_core_split_matches_unified(
     torch.testing.assert_close(out_split, out_unified, atol=atol, rtol=rtol)
     torch.testing.assert_close(
         split_layer.kv_cache[1], unified_layer.kv_cache[1], atol=atol, rtol=rtol
+    )
+
+
+def _conv1d_arm(conv1d_backend, common, conv_state, ssm_state, a_log, dt_bias, w):
+    """A Qwen GDN layer selecting this conv1d backend, and its step metadata."""
+    device = torch.device("cuda")
+    cfg = _make_vllm_config("qwen", None, conv1d_backend)
+    cfg.cache_config.mamba_ssm_cache_dtype = "bfloat16"
+    layer = _build_layer(
+        cfg, "qwen", conv_state.clone(), ssm_state.clone(), a_log, dt_bias, w
+    )
+    builder = GDNAttentionMetadataBuilder(
+        MambaSpec(
+            block_size=BLOCK_SIZE,
+            shapes=(conv_state.shape[1:], ssm_state.shape[1:]),
+            dtypes=(torch.bfloat16, torch.bfloat16),
+        ),
+        [layer.prefix],
+        cfg,
+        device,
+    )
+    with set_current_vllm_config(cfg):
+        meta = builder.build(0, common)
+    return cfg, layer, meta
+
+
+@pytest.mark.skipif(
+    not (
+        current_platform.is_cuda()
+        and current_platform.get_device_capability() in ((10, 0), (10, 3))
+        and FlashInferConv1dPrefillKernel.is_available()
+    ),
+    reason="FlashInfer conv1d needs compute capability 10.0 or 10.3",
+)
+@pytest.mark.parametrize(
+    "num_decodes,prefill_lens",
+    [(3, [64, 5]), (40, [33, 7]), (4, [])],
+    ids=["mixed", "mixed_over_32_seqs", "decode"],
+)
+@torch.inference_mode()
+def test_flashinfer_conv1d_matches_triton_in_gdn_layer(
+    dist_init, num_decodes, prefill_lens
+):
+    """A GDN layer asked for FlashInfer's conv1d runs it for its decodes and
+    mixed steps (more than 32 sequences included), matching the Triton conv."""
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    config = _make_vllm_config("qwen", None).model_config.hf_text_config
+    h, hv = config.linear_num_key_heads, config.linear_num_value_heads
+    k, v = config.linear_key_head_dim, config.linear_value_head_dim
+    conv_dim = 2 * h * k + hv * v
+    conv_shape, ssm_shape = MambaStateShapeCalculator.gated_delta_net_state_shape(
+        1, h, hv, k, v, 4, 0
+    )
+    batch = BatchSpec(
+        seq_lens=[64] * num_decodes + [length + 37 for length in prefill_lens],
+        query_lens=[1] * num_decodes + list(prefill_lens),
+    )
+    common = create_common_attn_metadata(
+        batch, BLOCK_SIZE, device, arange_block_indices=True
+    )
+    # Block zero is the null slot, not a live request's state.
+    common = common.replace(block_table_tensor=common.block_table_tensor + 1)
+    pool_size = int(common.block_table_tensor.max().item()) + 1
+    inputs = (
+        torch.randn(pool_size, *conv_shape, dtype=torch.bfloat16, device=device) * 0.05,
+        torch.randn(pool_size, *ssm_shape, dtype=torch.bfloat16, device=device) * 0.05,
+        torch.randn(hv, dtype=torch.float32, device=device) * 0.1,
+        torch.randn(hv, dtype=torch.float32, device=device) * 0.1,
+        torch.randn(conv_dim, 1, 4, dtype=torch.bfloat16, device=device) * 0.1,
+    )
+    num_tokens = batch.compute_num_tokens()
+    mixed_qkv = (
+        torch.randn(num_tokens, conv_dim, dtype=torch.bfloat16, device=device) * 0.1
+    )
+    a = torch.randn(num_tokens, hv, dtype=torch.bfloat16, device=device) * 0.1
+    b = torch.randn_like(a) * 0.1
+
+    triton_cfg, triton_layer, triton_meta = _conv1d_arm(None, common, *inputs)
+    triton_out = _run_forward_core(
+        triton_layer, triton_cfg, triton_meta, mixed_qkv, b, a
+    )
+
+    fi_cfg, fi_layer, fi_meta = _conv1d_arm(
+        MambaBackendEnum.FLASHINFER, common, *inputs
+    )
+    assert fi_layer.conv_prefill_kernel is FlashInferConv1dPrefillKernel
+    assert fi_layer.conv_decode_kernel is FlashInferConv1dDecodeKernel
+    fi_out = _run_forward_core(fi_layer, fi_cfg, fi_meta, mixed_qkv, b, a)
+
+    torch.testing.assert_close(
+        fi_layer.kv_cache[0], triton_layer.kv_cache[0], atol=0, rtol=0
+    )
+    torch.testing.assert_close(fi_out, triton_out, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(
+        fi_layer.kv_cache[1], triton_layer.kv_cache[1], atol=6e-2, rtol=6e-2
     )

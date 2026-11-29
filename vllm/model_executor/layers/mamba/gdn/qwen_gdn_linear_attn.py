@@ -36,6 +36,18 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
     UnquantizedLinearMethod,
 )
+from vllm.model_executor.layers.linear_attention.conv1d.decode.base import (
+    Conv1dDecodeKernel,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.decode.selector import (
+    select_conv1d_decode_kernel,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.prefill.base import (
+    Conv1dPrefillKernel,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.prefill.selector import (
+    select_conv1d_prefill_kernel,
+)
 from vllm.model_executor.layers.linear_attention.replayssm.plan import (
     ReplaySSMRingPlanner,
 )
@@ -55,10 +67,6 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
     is_conv_state_dim_first,
-)
-from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
-    causal_conv1d_fn,
-    causal_conv1d_update,
 )
 from vllm.model_executor.layers.mamba.ops.gather_initial_states import (
     gather_initial_states,
@@ -113,6 +121,7 @@ from vllm.v1.attention.backends.gdn_attn import (
     FLASHINFER_GDN_CHECKPOINT_ALIGNMENT,
     GDNAttentionMetadata,
 )
+from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -720,6 +729,11 @@ class ChunkGatedDeltaRule(CustomOp):
 
 @PluggableLayer.register("qwen_gated_delta_net_attention")
 class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+    # Selected wherever `_forward_core` runs; None only where a fused op does
+    # the conv (CPU with BF16, XPU's SYCL backend), which never reaches it.
+    conv_prefill_kernel: type[Conv1dPrefillKernel]
+    conv_decode_kernel: type[Conv1dDecodeKernel]
+
     def get_state_shape(
         self,
     ) -> tuple[tuple[int, ...], ...]:
@@ -881,6 +895,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             prefix=f"{prefix}.out_proj",
         )
 
+        self._select_conv1d_kernels(vllm_config)
+
         self.chunk_gated_delta_rule = ChunkGatedDeltaRule()
         self.gdn_prefill_backend = self.chunk_gated_delta_rule.gdn_prefill_backend
         self._prefill_kernels_warmed_up = False
@@ -984,6 +1000,82 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
+
+    def _select_conv1d_kernels(self, vllm_config: VllmConfig) -> None:
+        """Select the conv1d kernels wherever `_forward_core` runs, and register
+        the prefill kernel's warmup for this layer's conv. Where a fused op does
+        the conv instead (CPU with BF16, XPU's SYCL backend), a requested conv1d
+        backend is logged as unused."""
+        runs_forward_core = True
+        if current_platform.is_cpu():
+            from vllm.model_executor.layers.mamba.ops.cpu.gdn_attention import (
+                cpu_gdn_runs_forward_core,
+            )
+
+            runs_forward_core = self.model_config is not None and (
+                cpu_gdn_runs_forward_core(self.model_config.dtype)
+            )
+        elif current_platform.is_xpu():
+            runs_forward_core = self.gdn_xpu_backend == "triton"
+        if not runs_forward_core:
+            mamba_config = vllm_config.mamba_config
+            if (
+                mamba_config.conv1d_prefill_backend is not None
+                or mamba_config.conv1d_decode_backend is not None
+            ):
+                logger.warning_once(
+                    "--conv1d-prefill-backend and --conv1d-decode-backend don't "
+                    "apply to Gated DeltaNet on this platform: its fused op does "
+                    "its own conv1d, so the requested backends won't run."
+                )
+            return
+        # The selectors read the conv state's dtype. Not get_kv_cache_config:
+        # its prefill checkpoint alignment is known only once every layer is
+        # built.
+        spec = (
+            None
+            if self.model_config is None
+            else MambaSpec(
+                block_size=self.cache_config.block_size,
+                shapes=tuple(self.get_state_shape()),
+                dtypes=self.get_state_dtype(),
+            )
+        )
+        self.conv_prefill_kernel = select_conv1d_prefill_kernel(
+            vllm_config, spec, width=self.conv_kernel_size, activation=self.activation
+        )
+        self.conv_decode_kernel = select_conv1d_decode_kernel(
+            vllm_config, spec, width=self.conv_kernel_size, activation=self.activation
+        )
+        if spec is None:
+            return
+        dim_first = is_conv_state_dim_first()
+        conv_dim, conv_state_len = spec.shapes[0][:: 1 if dim_first else -1]
+        # `_forward_core` gets the q/k/v rows as a view of the q/k/v/z
+        # projection (flat layout) or concatenated (interleaved layout);
+        # splitting off speculative rows copies them.
+        qkv_stride = self.conv_dim // self.tp_size
+        x_row_strides = {
+            qkv_stride
+            if self.gqa_interleaved_layout
+            else self.in_proj_qkvz.output_size_per_partition
+        }
+        if self.num_spec:
+            x_row_strides.add(qkv_stride)
+        conv_bias = self.conv1d.bias
+        for x_row_stride in sorted(x_row_strides):
+            self.conv_prefill_kernel.register_warmup(
+                dim=conv_dim,
+                state_len=conv_state_len,
+                dim_first=dim_first,
+                x_row_stride=x_row_stride,
+                weight_dtype=self.conv1d.weight.dtype,
+                bias_dtype=None if conv_bias is None else conv_bias.dtype,
+                max_num_seqs=vllm_config.scheduler_config.max_num_seqs,
+                max_num_batched_tokens=(
+                    vllm_config.scheduler_config.max_num_batched_tokens
+                ),
+            )
 
     @property
     def step_lifecycle_owner(self) -> type["QwenGatedDeltaNetAttention"] | None:
@@ -2078,21 +2170,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # 1.1: Process the multi-query part
         if spec_sequence_masks is not None:
-            # spec_state_indices_tensor is always set when spec_sequence_masks is set
-            assert spec_state_indices_tensor is not None
-            mixed_qkv_spec = causal_conv1d_update(
+            assert attn_metadata.conv1d_decode is not None
+            mixed_qkv_spec = self.conv_decode_kernel.forward(
                 mixed_qkv_spec,
                 conv_state,
                 conv_weights,
                 self.conv1d.bias,
                 self.activation,
-                conv_state_indices=spec_state_indices_tensor[:, 0][  # type: ignore[index]
-                    : attn_metadata.num_spec_decodes  # type: ignore[attr-defined]
-                ],
-                num_accepted_tokens=num_accepted_tokens,
-                query_start_loc=spec_query_start_loc,
-                max_query_len=spec_state_indices_tensor.size(-1),
-                validate_data=False,
+                attn_metadata.conv1d_decode,
+                max_query_len=self.num_spec + 1,
             )
 
         # 1.2: Process the remaining part
@@ -2131,33 +2217,28 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 beta_scale=self.beta_scale,
             )
         elif attn_metadata.num_prefills > 0:
+            # The prefills and the non-speculative decodes that run with them.
             assert mixed_qkv_non_spec is not None
-            mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
-            # - "cache_indices" updates the conv_state cache in positions
-            #   pointed to by "state_indices_tensor"
-            mixed_qkv_non_spec = causal_conv1d_fn(
-                mixed_qkv_non_spec_T,
+            assert attn_metadata.conv1d_prefill is not None
+            mixed_qkv_non_spec = self.conv_prefill_kernel.forward(
+                mixed_qkv_non_spec.transpose(0, 1),
+                conv_state,
                 conv_weights,
                 self.conv1d.bias,
-                activation=self.activation,
-                conv_states=conv_state,
-                has_initial_state=has_initial_state,
-                cache_indices=non_spec_state_indices_tensor,
-                query_start_loc=non_spec_query_start_loc,
-                metadata=attn_metadata,
+                self.activation,
+                attn_metadata.conv1d_prefill,
             ).transpose(0, 1)
         elif attn_metadata.num_decodes > 0:
             assert mixed_qkv_non_spec is not None
-            mixed_qkv_non_spec = causal_conv1d_update(
+            assert attn_metadata.conv1d_decode is not None
+            mixed_qkv_non_spec = self.conv_decode_kernel.forward(
                 mixed_qkv_non_spec,
                 conv_state,
                 conv_weights,
                 self.conv1d.bias,
                 self.activation,
-                conv_state_indices=non_spec_state_indices_tensor[  # type: ignore[index]
-                    : attn_metadata.num_actual_tokens  # type: ignore[attr-defined]
-                ],
-                validate_data=True,
+                attn_metadata.conv1d_decode,
+                max_query_len=1,
             )
         else:
             mixed_qkv_non_spec = None
@@ -2700,14 +2781,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         conv_weights = self.conv1d.weight.view(
             self.conv1d.weight.size(0), self.conv1d.weight.size(2)
         )
-        mixed_qkv_non_spec = causal_conv1d_update(
+        assert attn_metadata.conv1d_decode is not None
+        mixed_qkv_non_spec = self.conv_decode_kernel.forward(
             mixed_qkv,
             conv_state,
             conv_weights,
             self.conv1d.bias,
             self.activation,
-            conv_state_indices=state_indices,
-            validate_data=False,
+            attn_metadata.conv1d_decode,
+            max_query_len=1,
         )
         out_buf = core_attn_out[:num_actual_tokens].unsqueeze(1)
         if self.use_replayssm:
@@ -2774,14 +2856,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         core_attn_out: torch.Tensor,
         attn_metadata: GDNAttentionMetadata,
     ) -> None:
-        state_indices = attn_metadata.spec_state_indices_tensor
-        cu_seqlens = attn_metadata.spec_query_start_loc
-        num_accepted_tokens = attn_metadata.num_accepted_tokens
-        assert state_indices is not None
-        assert cu_seqlens is not None
-        assert num_accepted_tokens is not None
-
-        num_requests = attn_metadata.num_spec_decodes
         num_actual_tokens = attn_metadata.num_actual_tokens
         conv_state = (
             self.kv_cache[0]
@@ -2791,17 +2865,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         conv_weights = self.conv1d.weight.view(
             self.conv1d.weight.size(0), self.conv1d.weight.size(2)
         )
-        mixed_qkv = causal_conv1d_update(
+        assert attn_metadata.conv1d_decode is not None
+        mixed_qkv = self.conv_decode_kernel.forward(
             mixed_qkv[:num_actual_tokens],
             conv_state,
             conv_weights,
             self.conv1d.bias,
             self.activation,
-            conv_state_indices=state_indices[:num_requests, 0],
-            num_accepted_tokens=num_accepted_tokens[:num_requests],
-            query_start_loc=cu_seqlens[: num_requests + 1],
-            max_query_len=state_indices.size(1),
-            validate_data=False,
+            attn_metadata.conv1d_decode,
+            max_query_len=self.num_spec + 1,
         )
         self._forward_core_decode_spec_post_conv_fused_norm(
             mixed_qkv=mixed_qkv,

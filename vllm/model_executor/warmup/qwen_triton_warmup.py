@@ -8,6 +8,9 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.layers.linear_attention.conv1d.prefill.triton import (
+    TritonConv1dPrefillKernel,
+)
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
@@ -49,6 +52,8 @@ class _QwenGDNWarmupConfig:
     state_stride_token: int
     state_dtype: torch.dtype
     fused_spec_decode: bool = False
+    # Whether the layers' conv1d prefill kernel is Triton's `causal_conv1d_fn`.
+    triton_conv_prefill: bool = True
     # The FlashInfer prefill takes exp(g) straight from fused_post_conv_prep.
     post_conv_g_exp: bool = False
 
@@ -144,6 +149,9 @@ def _qwen_gdn_warmup_config(
                 getattr(layer, "enable_fused_gdn_spec_decode", False)
             ),
             post_conv_g_exp=getattr(layer, "gdn_prefill_backend", None) == "flashinfer",
+            triton_conv_prefill=(
+                getattr(layer, "conv_prefill_kernel", None) is TritonConv1dPrefillKernel
+            ),
         )
 
     if found_layer:
@@ -415,7 +423,8 @@ def qwen_triton_warmup(
 
     max_num_tokens = max(1, int(runner.max_num_tokens))
     _warm_gated_rms_norm_kernel(device, gdn_config, max_num_tokens, model_config.dtype)
-    _warm_causal_conv1d_fwd_kernel(device, gdn_config)
+    if gdn_config.triton_conv_prefill:
+        _warm_causal_conv1d_fwd_kernel(device, gdn_config)
     _warm_fused_post_conv_kernel(device, gdn_config)
     # Pooling only runs full prefills; the decode update kernel is unused.
     if not runner.is_pooling_model:

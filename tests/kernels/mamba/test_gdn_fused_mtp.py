@@ -27,9 +27,16 @@ from tests.v1.attention.utils import (  # noqa: E402
     BatchSpec,
     create_common_attn_metadata,
     create_vllm_config,
+    register_mamba_layers,
 )
 from vllm.config import SpeculativeConfig, set_current_vllm_config  # noqa: E402
 from vllm.forward_context import set_forward_context  # noqa: E402
+from vllm.model_executor.layers.linear_attention.conv1d.decode.triton import (  # noqa: E402
+    TritonConv1dDecodeKernel,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.prefill.triton import (  # noqa: E402
+    TritonConv1dPrefillKernel,
+)
 from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn  # noqa: E402
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (  # noqa: E402
     ChunkGatedDeltaRule,
@@ -107,6 +114,14 @@ def _make_vllm_config():
     config.speculative_config = SpeculativeConfig(
         method="ngram", num_speculative_tokens=NUM_SPEC
     )
+    # The builder prepares the conv1d metadata of the kernels its layers chose.
+    register_mamba_layers(
+        config,
+        [PREFIX],
+        None,
+        conv_prefill_kernel=TritonConv1dPrefillKernel,
+        conv_decode_kernel=TritonConv1dDecodeKernel,
+    )
     return config
 
 
@@ -141,6 +156,9 @@ def _build_layer(
         norm=_TestGatedNorm(norm_weight, output_gate_activation),
         layer_norm_epsilon=EPS,
         gdn_decode_kernel="cuda",
+        num_spec=NUM_SPEC,
+        conv_prefill_kernel=TritonConv1dPrefillKernel,
+        conv_decode_kernel=TritonConv1dDecodeKernel,
     )
     with set_current_vllm_config(vllm_config):
         layer.chunk_gated_delta_rule = ChunkGatedDeltaRule()
