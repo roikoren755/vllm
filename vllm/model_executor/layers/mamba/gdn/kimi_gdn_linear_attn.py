@@ -14,6 +14,13 @@ from vllm.config import VllmConfig
 from vllm.distributed import divide, get_tensor_model_parallel_rank
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.custom_op import PluggableLayer
+from vllm.model_executor.layers.linear_attention.conv1d.decode.base import (
+    Conv1dDecodeKernel,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.prefill.base import (
+    Conv1dPrefillKernel,
+)
+from vllm.model_executor.layers.mamba.abstract import get_mamba_num_speculative_blocks
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.kda_checkpoint import (
     FlashKDAPrefillCheckpointExporter,
@@ -44,7 +51,6 @@ from ..mamba_utils import (
     MambaStateShapeCalculator,
     is_conv_state_dim_first,
 )
-from ..ops.causal_conv1d import causal_conv1d_fn, causal_conv1d_update
 from ..ops.gather_initial_states import gather_initial_states
 from ..ops.scatter_states import scatter_states
 
@@ -162,6 +168,9 @@ class _KimiGDNMergedColumnParallelLinear(MergedColumnParallelLinear):
 
 @PluggableLayer.register("kimi_gated_delta_net_attention")
 class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
+    conv_prefill_kernel: type[Conv1dPrefillKernel]
+    conv_decode_kernel: type[Conv1dDecodeKernel]
+
     def get_state_dtype(
         self,
     ) -> tuple[torch.dtype, torch.dtype]:
@@ -331,6 +340,9 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
 
+        self.vllm_config = vllm_config
+        self.select_conv1d_kernels(vllm_config, width=self.conv_size, activation="silu")
+
         _, recurrent_state_shape = self.get_state_shape()
         _, recurrent_state_dtype = self.get_state_dtype()
         scatter_states.register_warmup(
@@ -342,6 +354,33 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     def get_cache_checkpoint_alignment(self) -> int | None:
         return kda_prefill_checkpoint_alignment("triton")
+
+    def register_warmups(self) -> None:
+        conv_state = self.kv_cache[0]
+        if not is_conv_state_dim_first():
+            conv_state = conv_state.transpose(-1, -2)
+        # The prefill convolves the q, k and v views of the state, which share a
+        # geometry, over rows of the projection; splitting off speculative rows
+        # copies the rows and the slots.
+        x_row_strides = {self.in_proj_qkvgfab.output_size_per_partition}
+        state_indices_strides = {1 + get_mamba_num_speculative_blocks(self.vllm_config)}
+        if self.num_spec:
+            x_row_strides.add(3 * self.local_projection_size)
+            state_indices_strides.add(1)
+        scheduler_config = self.vllm_config.scheduler_config
+        for x_row_stride in sorted(x_row_strides):
+            self.conv_prefill_kernel.register_warmup(
+                conv_state=conv_state.split(self.local_projection_size, dim=-2)[0],
+                x_row_stride=x_row_stride,
+                dtype=self.model_config.dtype,
+                weight_dtype=self.conv1d.weight.dtype,
+                bias_dtype=None,
+                width=self.conv_size,
+                activation="silu",
+                state_indices_strides=tuple(sorted(state_indices_strides)),
+                max_num_seqs=scheduler_config.max_num_seqs,
+                max_num_batched_tokens=scheduler_config.max_num_batched_tokens,
+            )
 
     def rearrange_mixed_qkv(
         self, mixed_qkv: torch.Tensor
@@ -504,28 +543,16 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
         if spec_sequence_masks is not None:
             assert spec_state_indices_tensor is not None
             assert spec_query_start_loc is not None
-            spec_conv_indices = spec_state_indices_tensor[:, 0][: m.num_spec_decodes]
+            assert m.conv1d_decode is not None
             spec_max_query_len = spec_state_indices_tensor.size(-1)
-
-            # Sibling beta and, for full-rank gates, output-gate views remain
-            # live, so write the convolution output separately.
-            spec_conv_out = torch.empty(
-                mixed_qkv_spec.shape,
-                dtype=mixed_qkv_spec.dtype,
-                device=mixed_qkv_spec.device,
-            )
-            mixed_qkv_spec = causal_conv1d_update(
+            mixed_qkv_spec = self.conv_decode_kernel.forward(
                 mixed_qkv_spec,
                 conv_state,
                 conv_weights,
                 self.conv1d.bias,
-                activation="silu",
-                conv_state_indices=spec_conv_indices,
-                num_accepted_tokens=num_accepted_tokens,
-                query_start_loc=spec_query_start_loc,
+                "silu",
+                m.conv1d_decode,
                 max_query_len=spec_max_query_len,
-                validate_data=False,
-                out=spec_conv_out,
             )
             q_spec, k_spec, v_spec = (
                 rearrange(x, "n (h d) -> 1 n h d", d=self.head_dim)
@@ -568,21 +595,16 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # and produce dense Q/K/V without that extra traffic.
                 # TODO: Use packed conv once every KDA prefill backend accepts
                 # row-strided Q/K/V directly.
+                conv1d_prefill = m.conv1d_prefill
+                assert conv1d_prefill is not None
+
                 def _prefill_conv(
                     x: torch.Tensor,
                     state: torch.Tensor,
                     weight: torch.Tensor,
                 ) -> torch.Tensor:
-                    return causal_conv1d_fn(
-                        x.transpose(0, 1),
-                        weight,
-                        None,
-                        activation="silu",
-                        conv_states=state,
-                        has_initial_state=has_initial_state,
-                        cache_indices=non_spec_state_indices_tensor,
-                        query_start_loc=non_spec_query_start_loc,
-                        metadata=m,
+                    return self.conv_prefill_kernel.forward(
+                        x.transpose(0, 1), state, weight, None, "silu", conv1d_prefill
                     ).transpose(0, 1)
 
                 q_ns = _prefill_conv(q_ns, q_conv_state, q_conv_weight)
@@ -643,22 +665,15 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
                 decode_conv_indices = non_spec_state_indices_tensor[
                     : mixed_qkv_ns.size(0)
                 ]
-                # Sibling beta and, for full-rank gates, output-gate views
-                # remain live, so write the conv output separately.
-                packed_conv_out = torch.empty(
-                    mixed_qkv_ns.shape,
-                    dtype=mixed_qkv_ns.dtype,
-                    device=mixed_qkv_ns.device,
-                )
-                mixed_qkv_ns = causal_conv1d_update(
+                assert m.conv1d_decode is not None
+                mixed_qkv_ns = self.conv_decode_kernel.forward(
                     mixed_qkv_ns,
                     conv_state,
                     conv_weights,
                     self.conv1d.bias,
-                    activation="silu",
-                    conv_state_indices=decode_conv_indices,
-                    validate_data=True,
-                    out=packed_conv_out,
+                    "silu",
+                    m.conv1d_decode,
+                    max_query_len=1,
                 )
                 core_attn_out_non_spec, _ = fused_recurrent_kda_packed_decode(
                     mixed_qkv=mixed_qkv_ns,
