@@ -7,8 +7,14 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from vllm.config import VllmConfig, get_layers_from_vllm_config
+from vllm.config import ModelConfig, VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.layers.linear_attention.conv1d.decode.selector import (
+    select_conv1d_decode_kernel,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.prefill.selector import (
+    select_conv1d_prefill_kernel,
+)
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
@@ -39,6 +45,7 @@ class MambaBase(AttentionLayerBase):
     # Contains the KV cache (mamba state) for the layer
     # in the shape specified by `self.get_state_shape`.
     kv_cache: tuple[torch.Tensor, ...]
+    model_config: ModelConfig | None
     supports_dcp: bool = False
     requires_grid_checkpoint_alignment: bool = False
     # The kernels the layer selected, which its metadata builder prepares
@@ -75,6 +82,28 @@ class MambaBase(AttentionLayerBase):
     def register_warmups(self) -> None:
         """Register the JIT warmups of the kernels this layer selected. Runs once
         its KV cache is bound, so they compile for the cache's strides."""
+
+    def select_conv1d_kernels(
+        self, vllm_config: VllmConfig, *, width: int, activation: str | None
+    ) -> None:
+        """Select the layer's causal conv1d kernels. The selectors read only the
+        conv state's dtype, so the spec is built here: `get_kv_cache_config`'s
+        prefill checkpoint alignment is known only once every layer is built."""
+        spec = (
+            None
+            if self.model_config is None
+            else MambaSpec(
+                block_size=vllm_config.cache_config.block_size,
+                shapes=tuple(self.get_state_shape()),
+                dtypes=self.get_state_dtype(),
+            )
+        )
+        self.conv_prefill_kernel = select_conv1d_prefill_kernel(
+            vllm_config, spec, width=width, activation=activation
+        )
+        self.conv_decode_kernel = select_conv1d_decode_kernel(
+            vllm_config, spec, width=width, activation=activation
+        )
 
     @abstractmethod
     def get_state_shape(self) -> Iterable[tuple[int, ...]]:

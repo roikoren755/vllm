@@ -17,14 +17,8 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.linear_attention.conv1d.decode.base import (
     Conv1dDecodeKernel,
 )
-from vllm.model_executor.layers.linear_attention.conv1d.decode.selector import (
-    select_conv1d_decode_kernel,
-)
 from vllm.model_executor.layers.linear_attention.conv1d.prefill.base import (
     Conv1dPrefillKernel,
-)
-from vllm.model_executor.layers.linear_attention.conv1d.prefill.selector import (
-    select_conv1d_prefill_kernel,
 )
 from vllm.model_executor.layers.mamba.abstract import (
     MambaBase,
@@ -42,7 +36,6 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionMetadata
-from vllm.v1.kv_cache_interface import MambaSpec
 
 
 # --8<-- [start:short_conv]
@@ -112,18 +105,7 @@ class ShortConv(MambaBase, PluggableLayer):
         self.cache_config = cache_config
         self.vllm_config = vllm_config
         self.prefix = prefix
-        spec: MambaSpec | None = None
-        if model_config is not None:
-            layer_config = self.get_kv_cache_config(vllm_config)
-            assert layer_config is not None
-            assert isinstance(layer_config.spec, MambaSpec)
-            spec = layer_config.spec
-        self.conv_prefill_kernel = select_conv1d_prefill_kernel(
-            vllm_config, spec, width=self.L_cache, activation=None
-        )
-        self.conv_decode_kernel = select_conv1d_decode_kernel(
-            vllm_config, spec, width=self.L_cache, activation=None
-        )
+        self.select_conv1d_kernels(vllm_config, width=self.L_cache, activation=None)
 
     def forward(
         self,

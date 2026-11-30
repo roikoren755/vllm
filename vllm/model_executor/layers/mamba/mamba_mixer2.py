@@ -24,14 +24,8 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.linear_attention.conv1d.decode.base import (
     Conv1dDecodeKernel,
 )
-from vllm.model_executor.layers.linear_attention.conv1d.decode.selector import (
-    select_conv1d_decode_kernel,
-)
 from vllm.model_executor.layers.linear_attention.conv1d.prefill.base import (
     Conv1dPrefillKernel,
-)
-from vllm.model_executor.layers.linear_attention.conv1d.prefill.selector import (
-    select_conv1d_prefill_kernel,
 )
 from vllm.model_executor.layers.linear_attention.mamba2.decode.base import (
     MambaSSUKernel,
@@ -552,12 +546,6 @@ class MambaMixer2(MambaBase, PluggableLayer):
 
         if model_config is None:
             self.ssd_kernel = select_mamba2_ssd_kernel(vllm_config, None)
-            self.conv_prefill_kernel = select_conv1d_prefill_kernel(
-                vllm_config, None, width=conv_kernel_size, activation=activation
-            )
-            self.conv_decode_kernel = select_conv1d_decode_kernel(
-                vllm_config, None, width=conv_kernel_size, activation=activation
-            )
         else:
             layer_config = self.get_kv_cache_config(vllm_config)
             assert layer_config is not None
@@ -565,12 +553,9 @@ class MambaMixer2(MambaBase, PluggableLayer):
             assert isinstance(spec, MambaSpec)
             self.ssd_kernel = select_mamba2_ssd_kernel(vllm_config, spec)
             self.ssu_kernel = select_mamba_ssu_kernel(vllm_config, spec)
-            self.conv_prefill_kernel = select_conv1d_prefill_kernel(
-                vllm_config, spec, width=conv_kernel_size, activation=activation
-            )
-            self.conv_decode_kernel = select_conv1d_decode_kernel(
-                vllm_config, spec, width=conv_kernel_size, activation=activation
-            )
+        self.select_conv1d_kernels(
+            vllm_config, width=conv_kernel_size, activation=activation
+        )
 
     def register_warmups(self) -> None:
         if self.model_config is None:

@@ -4,6 +4,7 @@ import torch
 from transformers import PreTrainedConfig
 
 from vllm.config import (
+    ModelConfig,
     VllmConfig,
 )
 from vllm.distributed import (
@@ -21,6 +22,8 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
 class GatedDeltaNetAttention(PluggableLayer, MambaBase):
     """Base class for GatedDeltaNet attention layer."""
+
+    model_config: ModelConfig
 
     def __init__(
         self,

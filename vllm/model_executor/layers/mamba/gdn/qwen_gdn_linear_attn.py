@@ -39,14 +39,8 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.linear_attention.conv1d.decode.base import (
     Conv1dDecodeKernel,
 )
-from vllm.model_executor.layers.linear_attention.conv1d.decode.selector import (
-    select_conv1d_decode_kernel,
-)
 from vllm.model_executor.layers.linear_attention.conv1d.prefill.base import (
     Conv1dPrefillKernel,
-)
-from vllm.model_executor.layers.linear_attention.conv1d.prefill.selector import (
-    select_conv1d_prefill_kernel,
 )
 from vllm.model_executor.layers.linear_attention.replayssm.plan import (
     ReplaySSMRingPlanner,
@@ -122,7 +116,6 @@ from vllm.v1.attention.backends.gdn_attn import (
     FLASHINFER_GDN_CHECKPOINT_ALIGNMENT,
     GDNAttentionMetadata,
 )
-from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -1029,23 +1022,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     "its own conv1d, so the requested backends won't run."
                 )
             return
-        # The selectors read the conv state's dtype. Not get_kv_cache_config:
-        # its prefill checkpoint alignment is known only once every layer is
-        # built.
-        spec = (
-            None
-            if self.model_config is None
-            else MambaSpec(
-                block_size=self.cache_config.block_size,
-                shapes=tuple(self.get_state_shape()),
-                dtypes=self.get_state_dtype(),
-            )
-        )
-        self.conv_prefill_kernel = select_conv1d_prefill_kernel(
-            vllm_config, spec, width=self.conv_kernel_size, activation=self.activation
-        )
-        self.conv_decode_kernel = select_conv1d_decode_kernel(
-            vllm_config, spec, width=self.conv_kernel_size, activation=self.activation
+        self.select_conv1d_kernels(
+            vllm_config, width=self.conv_kernel_size, activation=self.activation
         )
 
     def register_warmups(self) -> None:
