@@ -26,12 +26,17 @@ from vllm.distributed.utils import divide
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import RMSNormGated
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
-from vllm.model_executor.layers.mamba.abstract import MambaBase
-from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
-from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
-    causal_conv1d_fn,
-    causal_conv1d_update,
+from vllm.model_executor.layers.linear_attention.conv1d.decode.base import (
+    Conv1dDecodeKernel,
 )
+from vllm.model_executor.layers.linear_attention.conv1d.prefill.base import (
+    Conv1dPrefillKernel,
+)
+from vllm.model_executor.layers.mamba.abstract import (
+    MambaBase,
+    get_mamba_num_speculative_blocks,
+)
+from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
@@ -214,6 +219,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
     decay and the output gate stay per token.
     """
 
+    conv_prefill_kernel: type[Conv1dPrefillKernel]
+    conv_decode_kernel: type[Conv1dDecodeKernel]
+
     def __init__(
         self,
         config: PreTrainedConfig,
@@ -330,6 +338,10 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         compilation_config.static_forward_context[prefix] = self
         self.kv_cache = (torch.tensor([]), torch.tensor([]))
         self.num_spec = vllm_config.num_speculative_tokens
+        self.vllm_config = vllm_config
+        self.select_conv1d_kernels(
+            vllm_config, width=self.conv_kernel_size, activation=self.activation
+        )
 
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:
@@ -355,6 +367,33 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             self.num_householder,
             self.num_spec,
         )
+
+    def register_warmups(self) -> None:
+        assert self.model_config is not None
+        conv_state = self.kv_cache[0]
+        if not is_conv_state_dim_first():
+            conv_state = conv_state.transpose(-1, -2)
+        # The prefill convolves rows of the projection; splitting off speculative
+        # rows copies the rows and the slots.
+        x_row_strides = {self.in_proj.output_size_per_partition}
+        state_indices_strides = {1 + get_mamba_num_speculative_blocks(self.vllm_config)}
+        if self.num_spec:
+            x_row_strides.add(self.conv_dim)
+            state_indices_strides.add(1)
+        scheduler_config = self.vllm_config.scheduler_config
+        for x_row_stride in sorted(x_row_strides):
+            self.conv_prefill_kernel.register_warmup(
+                conv_state=conv_state,
+                x_row_stride=x_row_stride,
+                dtype=self.model_config.dtype,
+                weight_dtype=self.conv1d.weight.dtype,
+                bias_dtype=None,
+                width=self.conv_kernel_size,
+                activation=self.activation,
+                state_indices_strides=tuple(sorted(state_indices_strides)),
+                max_num_seqs=scheduler_config.max_num_seqs,
+                max_num_batched_tokens=scheduler_config.max_num_batched_tokens,
+            )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.forward_projected(*self.project(hidden_states))
@@ -565,17 +604,15 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
 
         batch = attn_metadata.num_spec_decodes
         width = spec_indices.size(-1)
-        mixed_vkq = causal_conv1d_update(
+        assert attn_metadata.conv1d_decode is not None
+        mixed_vkq = self.conv_decode_kernel.forward(
             mixed_vkq,
             conv_state,
             conv_weights,
             None,
             self.activation,
-            conv_state_indices=spec_indices[:, 0][:batch],
-            num_accepted_tokens=num_accepted,
-            query_start_loc=query_start_loc,
+            attn_metadata.conv1d_decode,
             max_query_len=width,
-            validate_data=False,
         )
         # These depend only on the step's metadata, so the first GDP layer builds
         # them and the layers sharing the metadata reuse them. A graph capture
@@ -670,26 +707,25 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         assert state_indices is not None and query_start_loc is not None
 
         if attn_metadata.num_prefills > 0:
-            mixed_vkq = causal_conv1d_fn(
+            assert attn_metadata.conv1d_prefill is not None
+            mixed_vkq = self.conv_prefill_kernel.forward(
                 mixed_vkq.transpose(0, 1),
+                conv_state,
                 conv_weights,
                 None,
-                activation=self.activation,
-                conv_states=conv_state,
-                has_initial_state=attn_metadata.has_initial_state,
-                cache_indices=state_indices,
-                query_start_loc=query_start_loc,
-                metadata=attn_metadata,
+                self.activation,
+                attn_metadata.conv1d_prefill,
             ).transpose(0, 1)
         else:
-            mixed_vkq = causal_conv1d_update(
+            assert attn_metadata.conv1d_decode is not None
+            mixed_vkq = self.conv_decode_kernel.forward(
                 mixed_vkq,
                 conv_state,
                 conv_weights,
                 None,
                 self.activation,
-                conv_state_indices=state_indices[: attn_metadata.num_decodes],
-                validate_data=True,
+                attn_metadata.conv1d_decode,
+                max_query_len=1,
             )
         # The decode kernel L2-normalizes q/k itself (same rsqrt(sum + 1e-6) as
         # l2norm_fwd, in fp32), saving two kernels per layer and step.
