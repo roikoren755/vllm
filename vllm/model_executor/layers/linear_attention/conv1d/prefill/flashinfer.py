@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cache
 
 import torch
@@ -82,7 +82,7 @@ class FlashInferConv1dPrefillKernel(Conv1dPrefillKernel):
             _Geometry(
                 dim,
                 state_len,
-                conv_state.stride(2) == 1,
+                (conv_state.stride(1), conv_state.stride(2)),
                 x_row_stride,
                 weight_dtype,
                 bias_dtype,
@@ -145,7 +145,8 @@ class _Geometry:
 
     dim: int
     state_len: int
-    dim_first: bool
+    state_strides: tuple[int, int]
+    """The conv state's channel and position strides."""
     x_row_stride: int
     weight_dtype: torch.dtype
     bias_dtype: torch.dtype | None
@@ -153,9 +154,21 @@ class _Geometry:
 
 @dataclass(frozen=True, slots=True)
 class _WarmupCase:
-    geometry: _Geometry
+    """A prefill of `geometry`'s layer, and what else FlashInfer keys the kernel
+    it runs on (`_run` in `flashinfer.mamba.causal_conv1d`, 0.7.6). Layers that
+    differ only elsewhere share a case."""
+
+    geometry: _Geometry = field(compare=False)
     num_seqs: int
     num_tokens: int
+    channel_stride_one: bool
+    full_tile: bool
+    """`dim >= 256`."""
+    weight_dtype: torch.dtype
+    bias_dtype: torch.dtype | None
+    static_strides: tuple[int, int, int, int] | None
+    """`x`'s and `out`'s row strides and the state's channel and position
+    strides, for row-strided `x` and more than one sequence."""
 
 
 class _PrefillWarmup(VllmJitKernel[_WarmupCase]):
@@ -168,12 +181,27 @@ class _PrefillWarmup(VllmJitKernel[_WarmupCase]):
         """One prefill per variant a batch can reach: one sequence, a few
         (chunk map inlined) or many, each with FlashInfer's short and long
         token tile, which it picks by tokens per sequence."""
+        # FlashInfer allocates `out` compact.
+        strides = (geometry.x_row_stride, geometry.dim, *geometry.state_strides)
         cases = []
         for num_seqs in (1, 2, _MAX_INLINE_PREFILLS + 1):
             long_tile = 64 if num_seqs > _MAX_INLINE_PREFILLS else 128
             for num_tokens in (num_seqs, long_tile * num_seqs):
                 if num_seqs <= max_num_seqs and num_tokens <= max_num_batched_tokens:
-                    cases.append(_WarmupCase(geometry, num_seqs, num_tokens))
+                    cases.append(
+                        _WarmupCase(
+                            geometry,
+                            num_seqs,
+                            num_tokens,
+                            channel_stride_one=geometry.state_strides[0] == 1,
+                            full_tile=geometry.dim >= 256,
+                            weight_dtype=geometry.weight_dtype,
+                            bias_dtype=geometry.bias_dtype,
+                            static_strides=strides
+                            if geometry.x_row_stride != geometry.dim and num_seqs > 1
+                            else None,
+                        )
+                    )
         return cases
 
     @torch.inference_mode()
@@ -186,14 +214,11 @@ class _PrefillWarmup(VllmJitKernel[_WarmupCase]):
         rows = torch.randn(
             compile_key.num_tokens, g.x_row_stride, device=device, dtype=dtype
         )
-        if g.dim_first:
-            state = torch.zeros(
-                num_seqs, g.dim, g.state_len, device=device, dtype=dtype
-            )
-        else:
-            state = torch.zeros(
-                num_seqs, g.state_len, g.dim, device=device, dtype=dtype
-            ).transpose(1, 2)
+        channel_stride, position_stride = g.state_strides
+        span = (g.dim - 1) * channel_stride + (g.state_len - 1) * position_stride + 1
+        state = torch.zeros(num_seqs * span, device=device, dtype=dtype).as_strided(
+            (num_seqs, g.dim, g.state_len), (span, channel_stride, position_stride)
+        )
         weight = torch.randn(
             g.dim, FLASHINFER_CONV1D_WIDTH, device=device, dtype=g.weight_dtype
         )

@@ -554,19 +554,40 @@ requires_flashinfer_conv1d = pytest.mark.skipif(
 FI_DIM, FI_WIDTH, FI_SLOTS = 1280, 4, 64
 
 
-def _fi_layer(state_len, dim_first):
+def _fi_layer(state_len, dim_first, dim=FI_DIM):
     """Conv weights and a conv state pool laid out as a Mamba2 layer reads
     them: views into padded cache pages, dim-first or state-first."""
     dtype = torch.bfloat16
-    weight = torch.randn(FI_DIM, FI_WIDTH, device=DEVICE, dtype=dtype)
-    bias = torch.randn(FI_DIM, device=DEVICE, dtype=dtype)
-    pages = torch.randn(FI_SLOTS, state_len * FI_DIM + 64, device=DEVICE, dtype=dtype)
-    payload = pages[:, : state_len * FI_DIM]
+    weight = torch.randn(dim, FI_WIDTH, device=DEVICE, dtype=dtype)
+    bias = torch.randn(dim, device=DEVICE, dtype=dtype)
+    pages = torch.randn(FI_SLOTS, state_len * dim + 64, device=DEVICE, dtype=dtype)
+    payload = pages[:, : state_len * dim]
     if dim_first:
-        state = payload.view(FI_SLOTS, FI_DIM, state_len)
+        state = payload.view(FI_SLOTS, dim, state_len)
     else:
-        state = payload.view(FI_SLOTS, state_len, FI_DIM).transpose(1, 2)
+        state = payload.view(FI_SLOTS, state_len, dim).transpose(1, 2)
     return weight, bias, state
+
+
+def _fi_kda_layer(state_len, dim_first):
+    """Conv weights and a conv state as a KDA layer reads them: FP32 weights,
+    no bias, and the k third of a packed q/k/v state pool, whose position
+    stride is three times its channels when state-first."""
+    weight = torch.randn(FI_DIM, FI_WIDTH, device=DEVICE, dtype=torch.float32)
+    _, _, packed = _fi_layer(state_len, dim_first, dim=3 * FI_DIM)
+    return weight, None, packed.split(FI_DIM, dim=1)[1]
+
+
+_FI_LAYERS = {"mamba": _fi_layer, "kda": _fi_kda_layer}
+
+
+def _clone_strided(state):
+    """A copy of `state` with its strides; `clone()` compacts a view into
+    larger cache pages."""
+    copy = torch.empty_strided(
+        state.shape, state.stride(), device=state.device, dtype=state.dtype
+    )
+    return copy.copy_(state)
 
 
 def _fi_rows(num_tokens):
@@ -769,6 +790,7 @@ def test_conv1d_prefill_leaves_zero_length_rows_alone(kernel_name):
 
 
 @requires_flashinfer_conv1d
+@pytest.mark.parametrize("layer", ["mamba", "kda"])
 @pytest.mark.parametrize("dim_first", [False, True])
 @pytest.mark.parametrize("num_spec", [0, 3])
 @pytest.mark.parametrize(
@@ -776,7 +798,7 @@ def test_conv1d_prefill_leaves_zero_length_rows_alone(kernel_name):
     [[37], [1, 2, 3, 70, 5, 6, 7, 300], [9] * 40],
     ids=["one", "eight", "forty"],
 )
-def test_flashinfer_conv1d_prefill_matches_triton(dim_first, num_spec, lengths):
+def test_flashinfer_conv1d_prefill_matches_triton(layer, dim_first, num_spec, lengths):
     """Fed vLLM's prefill metadata, FlashInfer's prefill writes the same conv
     states as Triton's and outputs the same up to BF16 rounding, so either
     prefill kernel can precede either decode kernel. Forty prefills need
@@ -789,7 +811,7 @@ def test_flashinfer_conv1d_prefill_matches_triton(dim_first, num_spec, lengths):
     )
 
     set_random_seed(0)
-    weight, bias, state = _fi_layer(FI_WIDTH - 1 + num_spec, dim_first)
+    weight, bias, state = _FI_LAYERS[layer](FI_WIDTH - 1 + num_spec, dim_first)
     slots = torch.randperm(FI_SLOTS - 1)[: len(lengths)] + 1
     has_initial_states = [i % 2 == 0 for i in range(len(lengths))]
     inputs = _prefill_inputs(lengths, slots.tolist(), has_initial_states)
@@ -797,7 +819,7 @@ def test_flashinfer_conv1d_prefill_matches_triton(dim_first, num_spec, lengths):
 
     outputs, states = [], []
     for kernel in (TritonConv1dPrefillKernel, FlashInferConv1dPrefillKernel):
-        kernel_state = state.clone()
+        kernel_state = _clone_strided(state)
         out = kernel.forward(
             x.T,
             kernel_state,
@@ -866,10 +888,11 @@ def test_triton_conv1d_prefill_warmup_covers_prefills(dim_first):
 
 
 @requires_flashinfer_conv1d
+@pytest.mark.parametrize("layer", ["mamba", "kda"])
 @pytest.mark.parametrize("dim_first", [False, True])
 @pytest.mark.parametrize("num_spec", [0, 3])
 @pytest.mark.parametrize("padded", [False, True])
-def test_flashinfer_conv1d_decode_matches_triton(dim_first, num_spec, padded):
+def test_flashinfer_conv1d_decode_matches_triton(layer, dim_first, num_spec, padded):
     """Fed vLLM's decode metadata (a `(rows, 1 + num_spec)` state index
     buffer, padded with the null block in a full CUDA graph), FlashInfer's
     decode matches Triton's on the live rows and leaves the null block alone.
@@ -885,7 +908,7 @@ def test_flashinfer_conv1d_decode_matches_triton(dim_first, num_spec, padded):
 
     set_random_seed(0)
     state_len, query_len = FI_WIDTH - 1 + num_spec, 1 + num_spec
-    weight, bias, state = _fi_layer(state_len, dim_first)
+    weight, bias, state = _FI_LAYERS[layer](state_len, dim_first)
     num_decodes = 5
     rows = 8 if padded else num_decodes
     indices = torch.full((rows, query_len), NULL_BLOCK_ID, dtype=torch.int32)
@@ -917,7 +940,7 @@ def test_flashinfer_conv1d_decode_matches_triton(dim_first, num_spec, padded):
     )
     x = _fi_rows(rows * query_len)
 
-    triton_state, fi_state = state.clone(), state.clone()
+    triton_state, fi_state = _clone_strided(state), _clone_strided(state)
     # Triton writes its output over its input.
     triton_out = TritonConv1dDecodeKernel.forward(
         x.clone(),
@@ -1002,8 +1025,9 @@ def test_flashinfer_conv1d_plain_decode_on_wide_state_matches_triton(dim_first):
 
 
 @requires_flashinfer_conv1d
+@pytest.mark.parametrize("layer", ["mamba", "kda"])
 @create_new_process_for_each_test("spawn")
-def test_registered_flashinfer_conv1d_prefill_warmup_leaves_nothing_to_compile():
+def test_registered_flashinfer_conv1d_prefill_warmup_leaves_nothing_to_compile(layer):
     """FlashInfer compiles a conv prefill variant per batch shape class on
     first use. After the registry's warmup, prefills of one, a few and more
     than 32 sequences, short and long, with and without cached states, compile
@@ -1022,14 +1046,14 @@ def test_registered_flashinfer_conv1d_prefill_warmup_leaves_nothing_to_compile()
     os.environ["FLASHINFER_CUTE_DSL_DISABLE_CACHE"] = "1"
     set_random_seed(0)
     num_spec = 3
-    weight, bias, state = _fi_layer(FI_WIDTH - 1 + num_spec, dim_first=False)
+    weight, bias, state = _FI_LAYERS[layer](FI_WIDTH - 1 + num_spec, dim_first=False)
     registry = JitWarmupRegistry(None)
     with registry.activate():
         FlashInferConv1dPrefillKernel.register_warmup(
             conv_state=state,
             x_row_stride=_fi_rows(1).stride(0),
             weight_dtype=weight.dtype,
-            bias_dtype=bias.dtype,
+            bias_dtype=None if bias is None else bias.dtype,
             width=FI_WIDTH,
             activation="silu",
             state_indices_strides=(2,),
@@ -1052,3 +1076,60 @@ def test_registered_flashinfer_conv1d_prefill_warmup_leaves_nothing_to_compile()
             FlashInferConv1dPrefillKernel.prepare_metadata(*inputs),
         )
     torch.accelerator.synchronize()
+
+
+@requires_flashinfer_conv1d
+@create_new_process_for_each_test("spawn")
+def test_flashinfer_conv1d_prefill_warmup_cases_are_distinct_kernels():
+    """Each warmup case compiles a kernel no other case does. Layers whose
+    prefills reach the same FlashInfer kernels share cases: with compact
+    rows, or one sequence, FlashInfer doesn't compile the strides in, so the
+    row-strided and the compact layer below share their one-sequence cases."""
+    import os
+
+    import cutlass.cute as cute
+
+    from vllm.model_executor.layers.linear_attention.conv1d.prefill.flashinfer import (  # noqa: E501
+        _WARMUP,
+        _Geometry,
+    )
+
+    os.environ["FLASHINFER_CUTE_DSL_DISABLE_CACHE"] = "1"
+    set_random_seed(0)
+    weight, _, state = _fi_kda_layer(FI_WIDTH - 1, dim_first=False)
+    cases: dict = {}
+    for x_row_stride in (_fi_rows(1).stride(0), FI_DIM):
+        geometry = _Geometry(
+            FI_DIM,
+            FI_WIDTH - 1,
+            (state.stride(1), state.stride(2)),
+            x_row_stride,
+            weight.dtype,
+            None,
+        )
+        cases.update(dict.fromkeys(_WARMUP.get_warmup_keys(geometry, 64, 8192)))
+    # 2 one-sequence cases (shared), 4 strided and 4 compact multi-sequence ones.
+    assert len(cases) == 10
+
+    compiles = []
+    compile_fn = cute.compile
+
+    class _CountingCompile:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def __getitem__(self, options):
+            return _CountingCompile(self.inner[options])
+
+        def __call__(self, *args, **kwargs):
+            compiles.append(args[0] if args else None)
+            return self.inner(*args, **kwargs)
+
+    cute.compile = _CountingCompile(compile_fn)
+    try:
+        for case in cases:
+            before = len(compiles)
+            _WARMUP.compile(case)
+            assert len(compiles) > before, f"compiled nothing new: {case}"
+    finally:
+        cute.compile = compile_fn
