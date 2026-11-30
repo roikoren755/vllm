@@ -47,8 +47,17 @@ from vllm.model_executor.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from vllm.model_executor.layers.linear_attention.conv1d.decode.base import (
+    Conv1dDecodeKernel,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.prefill.base import (
+    Conv1dPrefillKernel,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.layers.mamba.abstract import (
+    MambaBase,
+    get_mamba_num_speculative_blocks,
+)
 from vllm.model_executor.layers.mamba.kda_checkpoint import (
     FlashKDAPrefillCheckpointExporter,
     TritonKDACheckpointSpec,
@@ -61,10 +70,6 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
     is_conv_state_dim_first,
-)
-from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
-    causal_conv1d_fn,
-    causal_conv1d_update,
 )
 from vllm.model_executor.layers.mla import (
     MLAModules,
@@ -647,6 +652,9 @@ class BailingMoeV3MLAAttention(nn.Module):
 class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
     # --8<-- [end:bailing_moe_v3_kimi_delta_attention]
 
+    conv_prefill_kernel: type[Conv1dPrefillKernel]
+    conv_decode_kernel: type[Conv1dDecodeKernel]
+
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:
         return MambaAttentionBackendEnum.GDN_ATTN
@@ -814,8 +822,42 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
         ):
             compilation_config.splitting_ops.append(splitting_op)
 
+        self.vllm_config = vllm_config
+        self.select_conv1d_kernels(vllm_config, width=self.conv_size, activation="silu")
+
     def get_cache_checkpoint_alignment(self) -> int | None:
         return kda_prefill_checkpoint_alignment("triton")
+
+    def register_warmups(self) -> None:
+        assert self.model_config is not None
+        conv_state = self.kv_cache[0]
+        if not is_conv_state_dim_first():
+            conv_state = conv_state.transpose(-1, -2)
+        # The prefill convolves the q, k and v chunks of the state, which share a
+        # geometry, over the q, k and v columns of the projection; splitting off
+        # speculative rows copies each.
+        projection = self.qkv_proj if self.separate_b_proj else self.qkvb_proj
+        assert projection is not None
+        x_row_strides = {projection.output_size_per_partition}
+        state_indices_strides = {1 + get_mamba_num_speculative_blocks(self.vllm_config)}
+        if self.num_speculative_tokens:
+            x_row_strides.add(self.projection_size_per_partition)
+            state_indices_strides.add(1)
+        conv_bias = self.q_conv1d.bias
+        scheduler_config = self.vllm_config.scheduler_config
+        for x_row_stride in sorted(x_row_strides):
+            self.conv_prefill_kernel.register_warmup(
+                conv_state=conv_state.chunk(3, dim=-2)[0],
+                x_row_stride=x_row_stride,
+                dtype=self.model_config.dtype,
+                weight_dtype=self.q_conv1d.weight.dtype,
+                bias_dtype=None if conv_bias is None else conv_bias.dtype,
+                width=self.conv_size,
+                activation="silu",
+                state_indices_strides=tuple(sorted(state_indices_strides)),
+                max_num_seqs=scheduler_config.max_num_seqs,
+                max_num_batched_tokens=scheduler_config.max_num_batched_tokens,
+            )
 
     def forward(
         self,
@@ -973,47 +1015,33 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
             assert k_proj_states_spec is not None
             assert v_proj_states_spec is not None
             assert spec_state_indices is not None
-            q_spec = causal_conv1d_update(
+            assert attn_metadata.conv1d_decode is not None
+            q_spec = self.conv_decode_kernel.forward(
                 q_proj_states_spec,
                 conv_state_q,
                 q_conv_weights,
                 self.q_conv1d.bias,
-                activation="silu",
-                conv_state_indices=spec_state_indices[:, 0][
-                    : attn_metadata.num_spec_decodes
-                ],
-                num_accepted_tokens=num_accepted_tokens,
-                query_start_loc=spec_query_start_loc,
+                "silu",
+                attn_metadata.conv1d_decode,
                 max_query_len=spec_state_indices.size(-1),
-                validate_data=False,
             )
-            k_spec = causal_conv1d_update(
+            k_spec = self.conv_decode_kernel.forward(
                 k_proj_states_spec,
                 conv_state_k,
                 k_conv_weights,
                 self.k_conv1d.bias,
-                activation="silu",
-                conv_state_indices=spec_state_indices[:, 0][
-                    : attn_metadata.num_spec_decodes
-                ],
-                num_accepted_tokens=num_accepted_tokens,
-                query_start_loc=spec_query_start_loc,
+                "silu",
+                attn_metadata.conv1d_decode,
                 max_query_len=spec_state_indices.size(-1),
-                validate_data=False,
             )
-            v_spec = causal_conv1d_update(
+            v_spec = self.conv_decode_kernel.forward(
                 v_proj_states_spec,
                 conv_state_v,
                 v_conv_weights,
                 self.v_conv1d.bias,
-                activation="silu",
-                conv_state_indices=spec_state_indices[:, 0][
-                    : attn_metadata.num_spec_decodes
-                ],
-                num_accepted_tokens=num_accepted_tokens,
-                query_start_loc=spec_query_start_loc,
+                "silu",
+                attn_metadata.conv1d_decode,
                 max_query_len=spec_state_indices.size(-1),
-                validate_data=False,
             )
         else:
             q_spec = k_spec = v_spec = None
@@ -1022,71 +1050,63 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
             assert q_proj_states_non_spec is not None
             assert k_proj_states_non_spec is not None
             assert v_proj_states_non_spec is not None
-            q = causal_conv1d_fn(
+            assert attn_metadata.conv1d_prefill is not None
+            q = self.conv_prefill_kernel.forward(
                 q_proj_states_non_spec.transpose(0, 1),
+                conv_state_q,
                 q_conv_weights,
                 self.q_conv1d.bias,
-                activation="silu",
-                conv_states=conv_state_q,
-                has_initial_state=has_initial_state,
-                cache_indices=state_indices,
-                query_start_loc=query_start_loc,
-                metadata=attn_metadata,
+                "silu",
+                attn_metadata.conv1d_prefill,
             ).transpose(0, 1)
-            k = causal_conv1d_fn(
+            k = self.conv_prefill_kernel.forward(
                 k_proj_states_non_spec.transpose(0, 1),
+                conv_state_k,
                 k_conv_weights,
                 self.k_conv1d.bias,
-                activation="silu",
-                conv_states=conv_state_k,
-                has_initial_state=has_initial_state,
-                cache_indices=state_indices,
-                query_start_loc=query_start_loc,
-                metadata=attn_metadata,
+                "silu",
+                attn_metadata.conv1d_prefill,
             ).transpose(0, 1)
-            v = causal_conv1d_fn(
+            v = self.conv_prefill_kernel.forward(
                 v_proj_states_non_spec.transpose(0, 1),
+                conv_state_v,
                 v_conv_weights,
                 self.v_conv1d.bias,
-                activation="silu",
-                conv_states=conv_state_v,
-                has_initial_state=has_initial_state,
-                cache_indices=state_indices,
-                query_start_loc=query_start_loc,
-                metadata=attn_metadata,
+                "silu",
+                attn_metadata.conv1d_prefill,
             ).transpose(0, 1)
         elif attn_metadata.num_decodes > 0:
             assert q_proj_states_non_spec is not None
             assert k_proj_states_non_spec is not None
             assert v_proj_states_non_spec is not None
             assert state_indices is not None
-            decode_indices = state_indices[:num_actual_tokens]
-            q = causal_conv1d_update(
+            assert attn_metadata.conv1d_decode is not None
+            q = self.conv_decode_kernel.forward(
                 q_proj_states_non_spec,
                 conv_state_q,
                 q_conv_weights,
                 self.q_conv1d.bias,
-                activation="silu",
-                conv_state_indices=decode_indices,
-                validate_data=True,
+                "silu",
+                attn_metadata.conv1d_decode,
+                max_query_len=1,
             )
-            k = causal_conv1d_update(
+            k = self.conv_decode_kernel.forward(
                 k_proj_states_non_spec,
                 conv_state_k,
                 k_conv_weights,
                 self.k_conv1d.bias,
-                activation="silu",
-                conv_state_indices=decode_indices,
-                validate_data=True,
+                "silu",
+                attn_metadata.conv1d_decode,
+                max_query_len=1,
             )
-            v = causal_conv1d_update(
+            v = self.conv_decode_kernel.forward(
                 v_proj_states_non_spec,
                 conv_state_v,
                 v_conv_weights,
                 self.v_conv1d.bias,
-                activation="silu",
-                conv_state_indices=decode_indices,
-                validate_data=True,
+                "silu",
+                attn_metadata.conv1d_decode,
+                max_query_len=1,
             )
         else:
             q = k = v = None
