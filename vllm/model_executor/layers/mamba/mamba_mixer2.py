@@ -592,6 +592,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 else conv_state.transpose(-1, -2)
             ),
             x_row_stride=self.in_proj.output_size_per_partition,
+            dtype=self.model_config.dtype,
             weight_dtype=self.conv1d.weight.dtype,
             bias_dtype=None if conv_bias is None else conv_bias.dtype,
             width=self.conv_kernel_size,

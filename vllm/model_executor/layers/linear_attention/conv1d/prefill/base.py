@@ -31,6 +31,7 @@ class Conv1dPrefillKernel(LinearAttnKernel):
         *,
         conv_state: torch.Tensor,
         x_row_stride: int,
+        dtype: torch.dtype,
         weight_dtype: torch.dtype,
         bias_dtype: torch.dtype | None,
         width: int,
@@ -40,9 +41,10 @@ class Conv1dPrefillKernel(LinearAttnKernel):
         max_num_batched_tokens: int,
     ) -> None:
         """Register the JIT warmup of this kernel's launches for a layer, once its
-        KV cache is bound: `conv_state` as `forward` takes it, inputs whose rows
-        are `x_row_stride` elements apart, and slots `state_indices_strides`
-        apart, as the layer's metadata builder passes them."""
+        KV cache is bound: `conv_state` as `forward` takes it, `dtype` inputs
+        whose rows are `x_row_stride` elements apart, and slots
+        `state_indices_strides` apart, as the layer's metadata builder passes
+        them."""
 
     @classmethod
     def prepare_metadata(

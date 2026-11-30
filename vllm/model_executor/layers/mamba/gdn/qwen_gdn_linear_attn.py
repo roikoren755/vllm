@@ -1074,6 +1074,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.conv_prefill_kernel.register_warmup(
                 conv_state=conv_state,
                 x_row_stride=x_row_stride,
+                dtype=self.model_config.dtype,
                 weight_dtype=self.conv1d.weight.dtype,
                 bias_dtype=None if conv_bias is None else conv_bias.dtype,
                 width=self.conv_kernel_size,

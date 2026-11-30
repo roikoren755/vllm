@@ -35,6 +35,7 @@ class TritonConv1dPrefillKernel(Conv1dPrefillKernel):
         *,
         conv_state: torch.Tensor,
         x_row_stride: int,
+        dtype: torch.dtype,
         weight_dtype: torch.dtype,
         bias_dtype: torch.dtype | None,
         width: int,
@@ -52,6 +53,7 @@ class TritonConv1dPrefillKernel(Conv1dPrefillKernel):
                     tuple(conv_state.stride()),
                     conv_state.dtype,
                     x_row_stride,
+                    dtype,
                     weight_dtype,
                     bias_dtype,
                     width,
@@ -127,6 +129,7 @@ class _WarmupCase:
     state_strides: tuple[int, ...]
     state_dtype: torch.dtype
     x_row_stride: int
+    dtype: torch.dtype
     weight_dtype: torch.dtype
     bias_dtype: torch.dtype | None
     width: int
@@ -145,15 +148,14 @@ class _PrefillWarmup(VllmJitKernel[_WarmupCase]):
     def compile(self, compile_key: _WarmupCase) -> None:
         case = compile_key
         device = torch.device(current_platform.device_type)
-        # Two slots with the cache's strides, and one token of a sequence in
-        # the null block, which the kernel skips.
+        # Two slots with the cache's strides, and a sequence in the null block,
+        # which the kernel skips.
         state = torch.empty_strided(
             (2, case.dim, case.state_len),
             case.state_strides,
             device=device,
             dtype=case.state_dtype,
         )
-        rows = torch.empty(1, case.x_row_stride, device=device, dtype=case.weight_dtype)
         weight = torch.empty(
             case.dim, case.width, device=device, dtype=case.weight_dtype
         )
@@ -168,17 +170,24 @@ class _PrefillWarmup(VllmJitKernel[_WarmupCase]):
             dtype=torch.int32,
             device=device,
         )[:, 0]
-        query_start_loc = torch.tensor([0, 1], dtype=torch.int32)
         kernel = TritonConv1dPrefillKernel
-        metadata = kernel.prepare_metadata(
-            query_start_loc.to(device),
-            query_start_loc,
-            slots,
-            torch.zeros(1, dtype=torch.bool, device=device),
-        )
-        kernel.forward(
-            rows[:, : case.dim].T, state, weight, bias, case.activation, metadata
-        )
+        # A lone token's input and output keep the projection's row stride (and
+        # so does its input cast to the state's dtype); several tokens' output,
+        # and their cast input, are compact.
+        for num_tokens in (1, 2):
+            rows = torch.empty(
+                num_tokens, case.x_row_stride, device=device, dtype=case.dtype
+            )
+            query_start_loc = torch.tensor([0, num_tokens], dtype=torch.int32)
+            metadata = kernel.prepare_metadata(
+                query_start_loc.to(device),
+                query_start_loc,
+                slots,
+                torch.zeros(1, dtype=torch.bool, device=device),
+            )
+            kernel.forward(
+                rows[:, : case.dim].T, state, weight, bias, case.activation, metadata
+            )
 
 
 _WARMUP = _PrefillWarmup()

@@ -67,6 +67,7 @@ class FlashInferConv1dPrefillKernel(Conv1dPrefillKernel):
         *,
         conv_state: torch.Tensor,
         x_row_stride: int,
+        dtype: torch.dtype,
         weight_dtype: torch.dtype,
         bias_dtype: torch.dtype | None,
         width: int,
@@ -75,7 +76,7 @@ class FlashInferConv1dPrefillKernel(Conv1dPrefillKernel):
         max_num_seqs: int,
         max_num_batched_tokens: int,
     ) -> None:
-        # Its constraints fix the width and activation, and it reads contiguous
+        # Its constraints fix the dtype, width and activation, and it reads contiguous
         # slots (`prepare_metadata`).
         dim, state_len = conv_state.shape[1:]
         _WARMUP.register_warmup(

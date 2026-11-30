@@ -228,6 +228,7 @@ class ShortConv(MambaBase, PluggableLayer):
             conv_state=conv_state,
             # The kernel convolves B * x, a new (tokens, dim) tensor.
             x_row_stride=conv_state.shape[1],
+            dtype=self.model_config.dtype,
             weight_dtype=self.conv.weight.dtype,
             bias_dtype=None if conv_bias is None else conv_bias.dtype,
             width=self.L_cache,

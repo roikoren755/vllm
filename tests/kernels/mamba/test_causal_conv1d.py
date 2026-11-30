@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 import pytest
 import torch
@@ -554,13 +554,15 @@ requires_flashinfer_conv1d = pytest.mark.skipif(
 FI_DIM, FI_WIDTH, FI_SLOTS = 1280, 4, 64
 
 
-def _fi_layer(state_len, dim_first, dim=FI_DIM):
+def _fi_layer(state_len, dim_first, dim=FI_DIM, state_dtype=torch.bfloat16):
     """Conv weights and a conv state pool laid out as a Mamba2 layer reads
     them: views into padded cache pages, dim-first or state-first."""
     dtype = torch.bfloat16
     weight = torch.randn(dim, FI_WIDTH, device=DEVICE, dtype=dtype)
     bias = torch.randn(dim, device=DEVICE, dtype=dtype)
-    pages = torch.randn(FI_SLOTS, state_len * dim + 64, device=DEVICE, dtype=dtype)
+    pages = torch.randn(
+        FI_SLOTS, state_len * dim + 64, device=DEVICE, dtype=state_dtype
+    )
     payload = pages[:, : state_len * dim]
     if dim_first:
         state = payload.view(FI_SLOTS, dim, state_len)
@@ -569,16 +571,16 @@ def _fi_layer(state_len, dim_first, dim=FI_DIM):
     return weight, bias, state
 
 
-def _fi_kda_layer(state_len, dim_first):
+def _fi_kda_layer(state_len, dim_first, state_dtype=torch.bfloat16):
     """Conv weights and a conv state as a KDA layer reads them: FP32 weights,
     no bias, and the k third of a packed q/k/v state pool, whose position
     stride is three times its channels when state-first."""
     weight = torch.randn(FI_DIM, FI_WIDTH, device=DEVICE, dtype=torch.float32)
-    _, _, packed = _fi_layer(state_len, dim_first, dim=3 * FI_DIM)
+    _, _, packed = _fi_layer(state_len, dim_first, 3 * FI_DIM, state_dtype)
     return weight, None, packed.split(FI_DIM, dim=1)[1]
 
 
-_FI_LAYERS = {"mamba": _fi_layer, "kda": _fi_kda_layer}
+_FI_LAYERS: dict[str, Callable[..., tuple]] = {"mamba": _fi_layer, "kda": _fi_kda_layer}
 
 
 def _clone_strided(state):
@@ -590,10 +592,10 @@ def _clone_strided(state):
     return copy.copy_(state)
 
 
-def _fi_rows(num_tokens):
+def _fi_rows(num_tokens, extra=96):
     """Conv inputs as the mixer passes them: rows of a wider projection."""
     projected = torch.randn(
-        num_tokens, FI_DIM + 96, device=DEVICE, dtype=torch.bfloat16
+        num_tokens, FI_DIM + extra, device=DEVICE, dtype=torch.bfloat16
     )
     return projected[:, :FI_DIM]
 
@@ -836,29 +838,37 @@ def test_flashinfer_conv1d_prefill_matches_triton(layer, dim_first, num_spec, le
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Triton JIT on CUDA")
+@pytest.mark.parametrize("layer", ["mamba", "kda"])
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("dim_first", [False, True])
 @create_new_process_for_each_test("spawn")
-def test_triton_conv1d_prefill_warmup_covers_prefills(dim_first):
+def test_triton_conv1d_prefill_warmup_covers_prefills(layer, state_dtype, dim_first):
     """`causal_conv1d_fn` compiles for the conv state's exact strides and the
     slots' stride. After the registry's warmup for a layer's bound state and its
     builder's slot strides, prefills of one and many sequences, with the slots
-    as a block-table column or contiguous, compile nothing. A fresh process
-    keeps other tests' compiles out of the JIT caches."""
+    as a block-table column or contiguous, compile nothing. The BF16 inputs'
+    rows are 8 elements past 16-alignment, so one token's strides and several
+    tokens' specialize differently, with or without the cast to an FP32 state,
+    whatever the weights' dtype. A fresh process keeps other tests' compiles out
+    of the JIT caches."""
     from vllm.model_executor.layers.linear_attention.conv1d.prefill.triton import (
         TritonConv1dPrefillKernel,
     )
     from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 
     set_random_seed(0)
-    weight, bias, state = _fi_layer(FI_WIDTH - 1 + 3, dim_first)
+    weight, bias, state = _FI_LAYERS[layer](
+        FI_WIDTH - 1 + 3, dim_first, state_dtype=state_dtype
+    )
     kernel = TritonConv1dPrefillKernel
     registry = JitWarmupRegistry(None)
     with registry.activate():
         kernel.register_warmup(
             conv_state=state,
-            x_row_stride=_fi_rows(1).stride(0),
+            x_row_stride=_fi_rows(1, extra=8).stride(0),
+            dtype=torch.bfloat16,
             weight_dtype=weight.dtype,
-            bias_dtype=bias.dtype,
+            bias_dtype=None if bias is None else bias.dtype,
             width=FI_WIDTH,
             activation="silu",
             state_indices_strides=(1, 2),
@@ -875,7 +885,7 @@ def test_triton_conv1d_prefill_warmup_covers_prefills(dim_first):
             contiguous = (*inputs[:2], inputs[2].contiguous(), inputs[3])
             for prefill_inputs in (inputs, contiguous):
                 kernel.forward(
-                    _fi_rows(sum(lengths)).T,
+                    _fi_rows(sum(lengths), extra=8).T,
                     state,
                     weight,
                     bias,
@@ -1052,6 +1062,7 @@ def test_registered_flashinfer_conv1d_prefill_warmup_leaves_nothing_to_compile(l
         FlashInferConv1dPrefillKernel.register_warmup(
             conv_state=state,
             x_row_stride=_fi_rows(1).stride(0),
+            dtype=torch.bfloat16,
             weight_dtype=weight.dtype,
             bias_dtype=None if bias is None else bias.dtype,
             width=FI_WIDTH,
