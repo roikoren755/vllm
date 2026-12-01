@@ -53,6 +53,11 @@ class MambaBase(AttentionLayerBase):
     ssu_kernel: "type[MambaSSUKernel] | None" = None
     conv_prefill_kernel: "type[Conv1dPrefillKernel] | None" = None
     conv_decode_kernel: "type[Conv1dDecodeKernel] | None" = None
+    # Whether the layer runs the decodes of mixed non-speculative steps
+    # without prefill checkpoints itself, outside its conv1d kernels. Its
+    # group's conv1d prefill kernel then gets only the prefill rows
+    # (`conv1d_prefill_no_decodes`).
+    fuses_mixed_step_decodes: bool = False
 
     @property
     def step_lifecycle_owner(self) -> "type[StepLifecycleOwner] | None":

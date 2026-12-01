@@ -207,7 +207,11 @@ class GDNAttentionMetadata:
     # The non-speculative rows (prefills and the decodes that run with them)
     # as the layers' conv1d prefill kernel reads them, and the speculative
     # rows, or a prefill-free step's decodes, as their decode kernel does.
+    # Where the layers run a mixed non-speculative step's decodes themselves
+    # (`MambaBase.fuses_mixed_step_decodes`), the prefill kernel gets only the
+    # step's prefill rows instead, as `conv1d_prefill_no_decodes`.
     conv1d_prefill: Conv1dPrefillMetadata | None = None
+    conv1d_prefill_no_decodes: Conv1dPrefillMetadata | None = None
     conv1d_decode: Conv1dDecodeMetadata | None = None
     # The Triton conv1d chunk map, for layers that call `causal_conv1d_fn`
     # themselves instead of selecting conv1d kernels.
@@ -339,6 +343,13 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         self.conv_decode_kernel = group_kernel(
             [layer.conv_decode_kernel for layer in layers]
         )
+        fuses_mixed_step_decodes = {layer.fuses_mixed_step_decodes for layer in layers}
+        if len(fuses_mixed_step_decodes) > 1:
+            raise ValueError(
+                "A KV cache group's layers disagree on running mixed steps' "
+                "decodes themselves"
+            )
+        self.fuses_mixed_step_decodes = fuses_mixed_step_decodes == {True}
         self.conv_decode_buffers: torch.Tensor | None = None
         if self.conv_decode_kernel is not None:
             self.conv_decode_buffers = self.conv_decode_kernel.allocate_buffers(
@@ -873,18 +884,35 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
 
         # After the staging above, so a full CUDA graph's decode slots land in
         # the persistent buffer it reads, padded rows included.
-        conv1d_prefill = conv1d_decode = None
+        conv1d_prefill = conv1d_prefill_no_decodes = conv1d_decode = None
         if num_prefills > 0 and self.conv_prefill_kernel is not None:
-            assert non_spec_query_start_loc is not None
-            assert non_spec_query_start_loc_cpu is not None
-            assert non_spec_state_indices_tensor is not None
-            assert has_initial_state is not None
-            conv1d_prefill = self.conv_prefill_kernel.prepare_metadata(
-                non_spec_query_start_loc,
-                non_spec_query_start_loc_cpu,
-                non_spec_state_indices_tensor,
-                has_initial_state,
-            )
+            if (
+                self.fuses_mixed_step_decodes
+                and spec_sequence_masks is None
+                and num_decodes > 0
+                and checkpoint is None
+            ):
+                assert prefill_query_start_loc is not None
+                assert prefill_query_start_loc_cpu is not None
+                assert prefill_state_indices is not None
+                assert prefill_has_initial_state is not None
+                conv1d_prefill_no_decodes = self.conv_prefill_kernel.prepare_metadata(
+                    prefill_query_start_loc,
+                    prefill_query_start_loc_cpu,
+                    prefill_state_indices,
+                    prefill_has_initial_state,
+                )
+            else:
+                assert non_spec_query_start_loc is not None
+                assert non_spec_query_start_loc_cpu is not None
+                assert non_spec_state_indices_tensor is not None
+                assert has_initial_state is not None
+                conv1d_prefill = self.conv_prefill_kernel.prepare_metadata(
+                    non_spec_query_start_loc,
+                    non_spec_query_start_loc_cpu,
+                    non_spec_state_indices_tensor,
+                    has_initial_state,
+                )
         if self.conv_decode_kernel is not None:
             # Non-speculative decodes never share a step with speculative
             # rows; they run with the prefills then.
@@ -939,6 +967,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             replayssm_seq_lens_d=replayssm_seq_lens_d,
             replayssm_align_block_size=replayssm_align_block_size,
             conv1d_prefill=conv1d_prefill,
+            conv1d_prefill_no_decodes=conv1d_prefill_no_decodes,
             conv1d_decode=conv1d_decode,
             nums_dict=nums_dict,
             batch_ptr=batch_ptr,
@@ -1037,6 +1066,14 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             conv1d_prefill = self.conv_prefill_kernel.with_state_indices(
                 conv1d_prefill, non_spec_indices[:rows]
             )
+        conv1d_prefill_no_decodes = m.conv1d_prefill_no_decodes
+        if conv1d_prefill_no_decodes is not None:
+            assert self.conv_prefill_kernel is not None
+            assert prefill_indices is not None
+            rows = conv1d_prefill_no_decodes.state_indices.shape[0]
+            conv1d_prefill_no_decodes = self.conv_prefill_kernel.with_state_indices(
+                conv1d_prefill_no_decodes, prefill_indices[:rows]
+            )
         conv1d_decode = m.conv1d_decode
         if conv1d_decode is not None:
             assert self.conv_decode_kernel is not None
@@ -1058,6 +1095,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             prefill_state_indices=prefill_indices,
             checkpoint=checkpoint,
             conv1d_prefill=conv1d_prefill,
+            conv1d_prefill_no_decodes=conv1d_prefill_no_decodes,
             conv1d_decode=conv1d_decode,
         )
 

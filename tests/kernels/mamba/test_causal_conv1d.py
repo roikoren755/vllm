@@ -846,11 +846,12 @@ def test_triton_conv1d_prefill_warmup_covers_prefills(layer, state_dtype, dim_fi
     """`causal_conv1d_fn` compiles for the conv state's exact strides and the
     slots' stride. After the registry's warmup for a layer's bound state and its
     builder's slot strides, prefills of one and many sequences, with the slots
-    as a block-table column or contiguous, compile nothing. The BF16 inputs'
-    rows are 8 elements past 16-alignment, so one token's strides and several
-    tokens' specialize differently, with or without the cast to an FP32 state,
-    whatever the weights' dtype. A fresh process keeps other tests' compiles out
-    of the JIT caches."""
+    as a block-table column or contiguous, or with the slots and history flags
+    of a mixed step's prefills starting past its decodes', compile nothing. The
+    BF16 inputs' rows are 8 elements past 16-alignment, so one token's strides
+    and several tokens' specialize differently, with or without the cast to an
+    FP32 state, whatever the weights' dtype. A fresh process keeps other tests'
+    compiles out of the JIT caches."""
     from vllm.model_executor.layers.linear_attention.conv1d.prefill.triton import (
         TritonConv1dPrefillKernel,
     )
@@ -883,7 +884,16 @@ def test_triton_conv1d_prefill_warmup_covers_prefills(layer, state_dtype, dim_fi
             has_initial_states = [i % 2 == 1 for i in range(len(lengths))]
             inputs = _prefill_inputs(lengths, slots, has_initial_states)
             contiguous = (*inputs[:2], inputs[2].contiguous(), inputs[3])
-            for prefill_inputs in (inputs, contiguous):
+            mixed = _prefill_inputs(
+                [1] * 3 + lengths, [1, 2, 3] + slots, [True] * 3 + has_initial_states
+            )
+            after_decodes = (
+                mixed[0][3:] - 3,
+                mixed[1][3:] - 3,
+                mixed[2][3:],
+                mixed[3][3:],
+            )
+            for prefill_inputs in (inputs, contiguous, after_decodes):
                 kernel.forward(
                     _fi_rows(sum(lengths), extra=8).T,
                     state,

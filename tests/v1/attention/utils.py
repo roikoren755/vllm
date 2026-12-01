@@ -237,6 +237,7 @@ def register_mamba_layers(
     ssu_kernel: type[MambaSSUKernel] | None = None,
     conv_prefill_kernel: type[Conv1dPrefillKernel] | None = None,
     conv_decode_kernel: type[Conv1dDecodeKernel] | None = None,
+    fuses_mixed_step_decodes: bool = False,
 ) -> None:
     """Register stand-in Mamba layers for builders that read their prefill
     checkpoint alignment and kernels from their group's layers."""
@@ -246,6 +247,7 @@ def register_mamba_layers(
         layer.ssu_kernel = ssu_kernel
         layer.conv_prefill_kernel = conv_prefill_kernel
         layer.conv_decode_kernel = conv_decode_kernel
+        layer.fuses_mixed_step_decodes = fuses_mixed_step_decodes
         forward_context[name] = layer
 
 

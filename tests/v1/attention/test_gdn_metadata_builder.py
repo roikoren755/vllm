@@ -168,6 +168,7 @@ def _create_gdn_builder(
     full_cuda_graph: bool = False,
     adaptive_verification: bool = False,
     conv_kernels: tuple[type, type] | None = None,
+    fuses_mixed_step_decodes: bool = False,
 ) -> GDNAttentionMetadataBuilder:
     """Create a GDNAttentionMetadataBuilder with minimal config; with
     `conv_kernels`, its layer selected these conv1d prefill and decode
@@ -192,6 +193,7 @@ def _create_gdn_builder(
             None,
             conv_prefill_kernel=conv_kernels[0],
             conv_decode_kernel=conv_kernels[1],
+            fuses_mixed_step_decodes=fuses_mixed_step_decodes,
         )
     mamba_spec = MambaSpec(
         block_size=BLOCK_SIZE,
@@ -262,13 +264,17 @@ def test_gdn_build_classification(test_case: GDNBuildTestCase):
         assert len(meta.spec_state_indices_tensor) == meta.num_spec_decodes
 
 
+@pytest.mark.parametrize("fuses_mixed_step_decodes", [False, True])
 @pytest.mark.parametrize("enable_prefix_caching", [False, True])
 @pytest.mark.parametrize("full_cuda_graph", [False, True])
 @pytest.mark.parametrize(
     "test_case", GDN_BUILD_TEST_CASES.values(), ids=GDN_BUILD_TEST_CASES.keys()
 )
 def test_update_block_table_matches_build(
-    test_case: GDNBuildTestCase, full_cuda_graph: bool, enable_prefix_caching: bool
+    test_case: GDNBuildTestCase,
+    full_cuda_graph: bool,
+    enable_prefix_caching: bool,
+    fuses_mixed_step_decodes: bool,
 ):
     """update_block_table() on another group's metadata matches build()."""
     batch = BatchSpec(seq_lens=test_case.seq_lens, query_lens=test_case.query_lens)
@@ -277,6 +283,7 @@ def test_update_block_table_matches_build(
             test_case.num_speculative_tokens,
             full_cuda_graph,
             conv_kernels=(TritonConv1dPrefillKernel, FlashInferConv1dDecodeKernel),
+            fuses_mixed_step_decodes=fuses_mixed_step_decodes,
         )
         for _ in range(3)
     )
@@ -313,7 +320,7 @@ def test_update_block_table_matches_build(
         source, common.block_table_tensor, common.slot_mapping
     )
 
-    for conv in ("conv1d_prefill", "conv1d_decode"):
+    for conv in ("conv1d_prefill", "conv1d_prefill_no_decodes", "conv1d_decode"):
         actual, want = getattr(meta, conv), getattr(expected, conv)
         assert (actual is None) == (want is None)
         if actual is not None:
@@ -522,7 +529,10 @@ def test_cudagraph_capture_batch_stays_decode_only():
 
 
 def _create_checkpoint_builder_and_batch(
-    num_spec: int, prefix_match_unit: int | None = 16
+    num_spec: int,
+    prefix_match_unit: int | None = 16,
+    conv_kernels: tuple[type, type] | None = None,
+    fuses_mixed_step_decodes: bool = False,
 ) -> tuple[GDNAttentionMetadataBuilder, CommonAttentionMetadata, dict]:
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B",
@@ -540,7 +550,15 @@ def _create_checkpoint_builder_and_batch(
         shapes=((16, 64),),
         dtypes=(torch.float16,),
     )
-    register_mamba_layers(vllm_config, ["layer.0"], 16)
+    conv_prefill_kernel, conv_decode_kernel = conv_kernels or (None, None)
+    register_mamba_layers(
+        vllm_config,
+        ["layer.0"],
+        16,
+        conv_prefill_kernel=conv_prefill_kernel,
+        conv_decode_kernel=conv_decode_kernel,
+        fuses_mixed_step_decodes=fuses_mixed_step_decodes,
+    )
     builder = GDNAttentionMetadataBuilder(
         kv_cache_spec=mamba_spec,
         layer_names=["layer.0"],
@@ -904,6 +922,7 @@ def test_gdn_build_conv1d_metadata(test_case: GDNBuildTestCase):
             prefill.state_indices, meta.non_spec_state_indices_tensor
         )
         torch.testing.assert_close(prefill.has_initial_state, meta.has_initial_state)
+    assert meta.conv1d_prefill_no_decodes is None
 
     decode = meta.conv1d_decode
     if meta.spec_sequence_masks is not None:
@@ -923,6 +942,57 @@ def test_gdn_build_conv1d_metadata(test_case: GDNBuildTestCase):
         assert decode.num_accepted_tokens is None
     else:
         assert decode is None
+
+
+@pytest.mark.parametrize(
+    "test_case", GDN_BUILD_TEST_CASES.values(), ids=GDN_BUILD_TEST_CASES.keys()
+)
+def test_gdn_build_conv1d_prefill_no_decodes(test_case: GDNBuildTestCase):
+    """A group whose layers run a mixed non-speculative step's decodes
+    themselves gets only that step's prefill rows, so the prefill kernel never
+    advances a decode row's conv state a second time; its other steps build
+    the full object."""
+    builder = _create_gdn_builder(
+        test_case.num_speculative_tokens,
+        conv_kernels=TRITON_CONV,
+        fuses_mixed_step_decodes=True,
+    )
+    batch = BatchSpec(seq_lens=test_case.seq_lens, query_lens=test_case.query_lens)
+    meta = _build(builder, batch, test_case.num_decode_draft_tokens)
+
+    mixed_step = (
+        meta.num_prefills > 0
+        and meta.spec_sequence_masks is None
+        and meta.num_decodes > 0
+    )
+    conv = meta.conv1d_prefill_no_decodes
+    if mixed_step:
+        assert meta.conv1d_prefill is None and conv is not None
+        torch.testing.assert_close(conv.query_start_loc, meta.prefill_query_start_loc)
+        torch.testing.assert_close(conv.state_indices, meta.prefill_state_indices)
+        torch.testing.assert_close(
+            conv.has_initial_state, meta.prefill_has_initial_state
+        )
+    else:
+        assert conv is None
+        assert (meta.conv1d_prefill is None) == (meta.num_prefills == 0)
+
+
+def test_gdn_conv1d_prefill_no_decodes_not_built_with_checkpoints():
+    """A step with prefill checkpoints runs its decodes with the prefills, as
+    the layers' fused decode declines it, so the prefill kernel gets every
+    non-speculative row."""
+    builder, common, kwargs = _create_checkpoint_builder_and_batch(
+        0, conv_kernels=TRITON_CONV, fuses_mixed_step_decodes=True
+    )
+    meta = builder.build(0, common, **kwargs)
+
+    assert meta.checkpoint is not None
+    assert meta.conv1d_prefill_no_decodes is None
+    assert meta.conv1d_prefill is not None
+    torch.testing.assert_close(
+        meta.conv1d_prefill.state_indices, meta.non_spec_state_indices_tensor
+    )
 
 
 @pytest.mark.parametrize("num_spec", [0, 3])

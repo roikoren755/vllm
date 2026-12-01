@@ -13,7 +13,15 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 
 
-@triton.jit(do_not_specialize_on_alignment=["num_cache_lines"])
+# A mixed step's prefill rows can start past its decode rows, so the slots and
+# history flags may start mid-tensor; each is read one element per sequence.
+@triton.jit(
+    do_not_specialize_on_alignment=[
+        "num_cache_lines",
+        "cache_indices_ptr",
+        "has_initial_states_ptr",
+    ]
+)
 def _causal_conv1d_fwd_kernel(  # continuous batching
     # Pointers to matrices
     x_ptr,  # (dim, cu_seqlen) holding `batch` of actual sequences + padded sequences
