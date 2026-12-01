@@ -288,6 +288,13 @@ def test_prefill_checkpoint_resumes_suffix(
     """Restoring both cached states must reproduce an uninterrupted prefill."""
     from types import SimpleNamespace
 
+    from tests.models.glm5next.conv1d_utils import attach_conv1d_metadata
+    from vllm.model_executor.layers.linear_attention.conv1d.decode.triton import (
+        TritonConv1dDecodeKernel,
+    )
+    from vllm.model_executor.layers.linear_attention.conv1d.prefill.triton import (
+        TritonConv1dPrefillKernel,
+    )
     from vllm.model_executor.layers.mamba import kda_checkpoint
     from vllm.model_executor.layers.mamba.checkpoint import (
         MambaPrefillCheckpointMetadata,
@@ -300,7 +307,6 @@ def test_prefill_checkpoint_resumes_suffix(
         GDNAttentionMetadata,
         build_flashinfer_kda_checkpoint_plan,
     )
-    from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
     from vllm.v1.worker.workspace import WorkspaceManager
 
     if backend == "flashkda":
@@ -319,6 +325,8 @@ def test_prefill_checkpoint_resumes_suffix(
     layer = object.__new__(kda.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
     layer.prefix = "layer.0"
+    layer.conv_prefill_kernel = TritonConv1dPrefillKernel
+    layer.conv_decode_kernel = TritonConv1dDecodeKernel
     layer.local_num_heads = heads
     layer.head_dim = D
     layer.conv_size = 4
@@ -374,9 +382,6 @@ def test_prefill_checkpoint_resumes_suffix(
     def run(qkv, g, b, slots, has_initial, checkpoint=None):
         n = qkv.shape[0] // 2
         cu_cpu = torch.tensor([0, n, 2 * n], dtype=torch.int32)
-        nums, batch_ptr, chunk_offsets = compute_causal_conv1d_metadata(
-            cu_cpu, device=device
-        )
         metadata = GDNAttentionMetadata(
             num_prefills=2,
             num_prefill_tokens=2 * n,
@@ -396,9 +401,6 @@ def test_prefill_checkpoint_resumes_suffix(
                 if backend == "flashinfer" and checkpoint is not None
                 else None
             ),
-            nums_dict=nums,
-            batch_ptr=batch_ptr,
-            token_chunk_offset_ptr=chunk_offsets,
         )
         monkeypatch.setattr(
             kda,
@@ -429,6 +431,7 @@ def test_prefill_checkpoint_resumes_suffix(
             metadata.num_accepted_tokens = torch.ones(
                 1, dtype=torch.int32, device=device
             )
+        metadata = attach_conv1d_metadata(metadata, layer)
         out = torch.empty(
             1, qkv.shape[0], heads, D, device=device, dtype=torch.bfloat16
         )

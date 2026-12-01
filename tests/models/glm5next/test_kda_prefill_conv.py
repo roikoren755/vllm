@@ -37,8 +37,9 @@ FlashKDA, without and with a speculative sequence in the step (the layer then
 gathers the non-spec rows into a dense tensor and the conv state is wider), and
 once with fp32 conv states (`--mamba-cache-dtype float32`); a real layer built
 with test_kda_flashinfer.py's helpers runs a mixed step whose decode rows
-FlashInfer's fused decode has already advanced (the conv sees them as null
-slots), through the Triton and the FlashInfer prefill consumers; conv states
+FlashInfer's fused decode has already advanced (the planar conv sees them as
+null slots, the stock conv only the prefill rows), through the Triton and the
+FlashInfer prefill consumers; conv states
 must agree bit for bit, the layer output and the recurrent state within 1e-2
 (the conv outputs may differ by one bf16 ulp, see above). The dispatch guard
 must send a short step to the stock kernel, and the option resolver must
@@ -640,6 +641,12 @@ NUM_SLOTS = 6  # the non-spec slots; a speculative sequence's slots follow
 
 def _hand_built_layer(kda, backend: str, dim_first: bool, device, monkeypatch):
     """A layer assembled without __init__, as test_kda_recurrent.py does."""
+    from vllm.model_executor.layers.linear_attention.conv1d.decode.triton import (
+        TritonConv1dDecodeKernel,
+    )
+    from vllm.model_executor.layers.linear_attention.conv1d.prefill.triton import (
+        TritonConv1dPrefillKernel,
+    )
     from vllm.model_executor.layers.mamba.kda_checkpoint import (
         FlashKDAPrefillCheckpointExporter,
     )
@@ -649,6 +656,8 @@ def _hand_built_layer(kda, backend: str, dim_first: bool, device, monkeypatch):
     layer = object.__new__(kda.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
     layer.prefix = "layer.0"
+    layer.conv_prefill_kernel = TritonConv1dPrefillKernel
+    layer.conv_decode_kernel = TritonConv1dDecodeKernel
     layer.local_num_heads = HEADS
     layer.head_dim = D
     layer.conv_size = 4
@@ -698,13 +707,9 @@ def _flashkda_buffer_specs(step):
 
 def _metadata(step, device):
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
-    from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
 
     lens, has_init, slots = step
     cu_cpu = torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()]).int()
-    nums, batch_ptr, chunk_offsets = compute_causal_conv1d_metadata(
-        cu_cpu, device=device
-    )
     num_decodes = sum(n == 1 for n in lens)
     return GDNAttentionMetadata(
         num_prefills=len(lens) - num_decodes,
@@ -719,9 +724,6 @@ def _metadata(step, device):
         non_spec_state_indices_tensor=torch.tensor(
             slots, dtype=torch.int32, device=device
         ),
-        nums_dict=nums,
-        batch_ptr=batch_ptr,
-        token_chunk_offset_ptr=chunk_offsets,
     )
 
 
@@ -760,12 +762,15 @@ def _run_step(
     kda, layer, step, conv, recurrent, conv_option, monkeypatch, device, num_spec=0
 ):
     """One _forward on clones of the caches; returns (out, conv, recurrent)."""
+    from tests.models.glm5next.conv1d_utils import attach_conv1d_metadata
+
     lens = step[0]
     width = 3 * HEADS * D
     metadata = _metadata(step, device)
     spec_tokens = (
         _add_spec_sequence(metadata, num_spec, len(lens), device) if num_spec else 0
     )
+    metadata = attach_conv1d_metadata(metadata, layer)
     num_tokens = sum(lens) + spec_tokens
     torch.manual_seed(1)
     # q|k|v is the leading, row-strided slice of the fused projection.
@@ -963,11 +968,12 @@ def test_planar_prefill_conv_with_flashinfer_decode(
     glm5next_model_dir, workspace_init, monkeypatch, prefill
 ):
     """A mixed step whose decode rows go through FlashInfer's fused decode
-    (conv, recurrence and norm in one launch): `_forward` then hands the conv
-    the decode rows as null slots, which neither kernel may touch, and the
-    planar kernel must match the stock kernel on the prefill rows, whichever
-    prefill backend consumes them. Built with test_kda_flashinfer.py's
-    real-layer helpers."""
+    (conv, recurrence and norm in one launch): `_forward` then hands the planar
+    kernel the decode rows as null slots, which it may not touch, and the
+    selected conv1d prefill kernel only the prefill rows. The planar kernel
+    must match the selected kernel on the prefill rows, whichever prefill
+    backend consumes them. Built with test_kda_flashinfer.py's real-layer
+    helpers."""
     from tests.models.glm5next.test_kda_flashinfer import (
         _forward,
         _hidden,

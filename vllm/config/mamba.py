@@ -68,12 +68,13 @@ class MambaConfig:
     conv1d_prefill_backend: MambaBackendEnum | None = None
     """Kernel backend for the causal conv1d of prefills, in the layers that
     select one (Mamba2, ShortConv, Gated DeltaNet, Gated DeltaProduct, and Kimi
-    Delta Attention in Kimi-Linear, AliceAI and Ling-3.0). "flashinfer" runs
-    FlashInfer's width-4 SiLU conv1d (SM100/SM103, BF16). A backend that can't
-    run fails at startup. Fused ops that do the conv run whatever the backend:
-    Gated DeltaNet's on CUDA's pure-prefill steps, and on CPU with BF16 and XPU,
-    where they do all of it (a requested backend is logged as unused). None
-    selects automatically: Triton on GPUs, "cpu" on CPU."""
+    Delta Attention in Kimi-Linear, AliceAI, Ling-3.0 and GLM-5.3-Flash).
+    "flashinfer" runs FlashInfer's width-4 SiLU conv1d (SM100/SM103, BF16). A
+    backend that can't run fails at startup. Fused ops that do the conv run
+    whatever the backend: Gated DeltaNet's on CUDA's pure-prefill steps, and on
+    CPU with BF16 and XPU, where they do all of it (a requested backend is
+    logged as unused); GLM-5.3-Flash's planar prefill conv and FlashInfer fused
+    decodes. None selects automatically: Triton on GPUs, "cpu" on CPU."""
 
     conv1d_decode_backend: MambaBackendEnum | None = None
     """Kernel backend for the causal conv1d of decodes, as

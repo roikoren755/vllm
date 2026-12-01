@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-5.3-Flash KDA layers on FlashInfer's kernels: the fused decode (conv +
-SiLU, the recurrence and the gated RMSNorm in one launch) and the CuTe DSL
-chunked prefill.
+SiLU, the recurrence and the gated RMSNorm in one launch), the CuTe DSL
+chunked prefill and the causal conv1d kernels.
 
 Each test runs the same layer, weights, caches and step once on the Triton
 path FlashInfer replaces and once on FlashInfer: conv states must match
@@ -17,9 +17,27 @@ import pytest
 import torch
 from transformers import Glm5NextTextConfig
 
-from tests.v1.attention.utils import create_vllm_config
+from tests.models.glm5next.conv1d_utils import attach_conv1d_metadata
+from tests.v1.attention.utils import (
+    BatchSpec,
+    create_common_attn_metadata,
+    create_vllm_config,
+)
 from vllm.config import SpeculativeConfig, VllmConfig, set_current_vllm_config
+from vllm.config.mamba import MambaBackendEnum
 from vllm.forward_context import set_forward_context
+from vllm.model_executor.layers.linear_attention.conv1d.decode.flashinfer import (
+    FlashInferConv1dDecodeKernel,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.decode.triton import (
+    TritonConv1dDecodeKernel,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.prefill.flashinfer import (
+    FlashInferConv1dPrefillKernel,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.prefill.triton import (
+    TritonConv1dPrefillKernel,
+)
 from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.models.glm5next.common.kda import (
@@ -28,13 +46,22 @@ from vllm.models.glm5next.common.kda import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
-from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
+from vllm.v1.attention.backends.gdn_attn import (
+    GDNAttentionMetadata,
+    GDNAttentionMetadataBuilder,
+)
+from vllm.v1.kv_cache_interface import MambaSpec
 
 if not current_platform.is_cuda():
     pytest.skip("FlashInfer KDA kernels are CUDA-only", allow_module_level=True)
 
 pytestmark = pytest.mark.usefixtures("dist_init")
+
+requires_flashinfer_conv1d = pytest.mark.skipif(
+    current_platform.get_device_capability() not in ((10, 0), (10, 3))
+    or not FlashInferConv1dPrefillKernel.is_available(),
+    reason="FlashInfer conv1d needs compute capability 10.0 or 10.3",
+)
 
 HIDDEN = 256
 D, W = 128, 4
@@ -69,8 +96,11 @@ def _make_layer(
     prefill: str = "triton",
     num_spec: int = 0,
     state_dtype: torch.dtype = torch.float32,
+    conv1d: tuple[str, str] | None = None,
+    num_slots: int = NUM_SLOTS,
 ) -> tuple[Glm5NextLinearAttention, VllmConfig]:
-    """A layer with seeded weights and caches, post-processed as after a load."""
+    """A layer with seeded weights and caches, post-processed as after a load;
+    `conv1d` names its conv1d prefill and decode backends."""
     vllm_config = create_vllm_config(
         model_name=model_dir,
         dtype=torch.bfloat16,
@@ -79,6 +109,10 @@ def _make_layer(
     vllm_config.cache_config.mamba_ssm_cache_dtype = (
         "float32" if state_dtype == torch.float32 else "bfloat16"
     )
+    if conv1d is not None:
+        mamba_config = vllm_config.mamba_config
+        mamba_config.conv1d_prefill_backend = MambaBackendEnum(conv1d[0])
+        mamba_config.conv1d_decode_backend = MambaBackendEnum(conv1d[1])
     vllm_config.additional_config = {
         "kda_decode_backend": decode,
         "kda_prefill_backend": prefill,
@@ -108,7 +142,7 @@ def _make_layer(
     shapes, dtypes = layer.get_state_shape(), layer.get_state_dtype()
     page_bytes = sum(prod(s) * d.itemsize for s, d in zip(shapes, dtypes))
     layer.bind_kv_cache(
-        torch.zeros(NUM_SLOTS, 1, 1, page_bytes, dtype=torch.int8, device="cuda")
+        torch.zeros(num_slots, 1, 1, page_bytes, dtype=torch.int8, device="cuda")
     )
     for cache, scale in zip(layer.kv_cache, (1.0, 0.2)):
         cache.copy_(scale * torch.randn(cache.shape, device="cuda", generator=g))
@@ -130,7 +164,7 @@ def _hidden(num_tokens: int, seed: int = 1) -> torch.Tensor:
     return torch.randn(num_tokens, HIDDEN, device="cuda", generator=g).bfloat16()
 
 
-def _forward(
+def _run_layer(
     layer: Glm5NextLinearAttention,
     vllm_config: VllmConfig,
     meta: GDNAttentionMetadata,
@@ -144,6 +178,17 @@ def _forward(
         return layer(hidden, positions)
 
 
+def _forward(
+    layer: Glm5NextLinearAttention,
+    vllm_config: VllmConfig,
+    meta: GDNAttentionMetadata,
+    hidden: torch.Tensor,
+) -> torch.Tensor:
+    """Run the step of hand-built `meta`, with the conv1d objects the metadata
+    builder would attach for `layer`."""
+    return _run_layer(layer, vllm_config, attach_conv1d_metadata(meta, layer), hidden)
+
+
 def _prefill_fields(
     qsl_cpu: torch.Tensor,
     num_decodes: int,
@@ -152,14 +197,8 @@ def _prefill_fields(
 ) -> dict[str, Any]:
     """The prefill rows' metadata, rebased past the leading decode rows."""
     qsl = qsl_cpu.cuda()
-    nums_dict, batch_ptr, token_chunk_offset_ptr = compute_causal_conv1d_metadata(
-        qsl_cpu, device=qsl.device
-    )
     return dict(
         has_initial_state=has_initial_state,
-        nums_dict=nums_dict,
-        batch_ptr=batch_ptr,
-        token_chunk_offset_ptr=token_chunk_offset_ptr,
         prefill_query_start_loc=qsl[num_decodes:] - num_decodes,
         prefill_state_indices=indices[num_decodes:],
         prefill_has_initial_state=has_initial_state[num_decodes:],
@@ -448,12 +487,15 @@ def test_prefill_syncs_once_per_step(model_dir):
     of the offsets, so only the first layer blocks the host."""
     _require_flashinfer_prefill(torch.float32)
     first, second = (_make_layer(model_dir, 16, prefill="flashinfer") for _ in range(2))
-    meta = _non_spec_metadata([40, 17], 0, [3, 5], [False, True])
+    # As the builder does, before the step: both layers select the same kernels.
+    meta = attach_conv1d_metadata(
+        _non_spec_metadata([40, 17], 0, [3, 5], [False, True]), first[0]
+    )
     hidden = _hidden(57)
-    _forward(*first, meta, hidden)
+    _run_layer(*first, meta, hidden)
     torch.cuda.set_sync_debug_mode("error")
     try:
-        _forward(*second, meta, hidden)
+        _run_layer(*second, meta, hidden)
     finally:
         torch.cuda.set_sync_debug_mode("default")
 
@@ -525,3 +567,165 @@ def test_decode_cuda_graph_replay(model_dir):
     torch.testing.assert_close(out[live], expected[live], atol=0, rtol=0)
     for replayed, reference in zip(captured[0].kv_cache, eager[0].kv_cache):
         torch.testing.assert_close(replayed, reference, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "conv1d",
+    [
+        None,
+        pytest.param(("flashinfer", "flashinfer"), marks=requires_flashinfer_conv1d),
+    ],
+    ids=["default", "flashinfer"],
+)
+@pytest.mark.parametrize("num_spec", [0, 2])
+@torch.inference_mode()
+def test_glm5next_kda_conv1d_selection(model_dir, conv1d, num_spec):
+    """The layer selects Triton's conv1d kernels by default and FlashInfer's
+    when asked; its own fused paths (the planar prefill conv and FlashInfer's
+    fused decode) resolve as they do with Triton's, and the fused decode runs
+    a mixed step's decodes only without speculative decoding."""
+    layer, _ = _make_layer(model_dir, 16, "auto", num_spec=num_spec, conv1d=conv1d)
+    kernels = (layer.conv_prefill_kernel, layer.conv_decode_kernel)
+    if conv1d is None:
+        assert kernels == (TritonConv1dPrefillKernel, TritonConv1dDecodeKernel)
+    else:
+        assert kernels == (FlashInferConv1dPrefillKernel, FlashInferConv1dDecodeKernel)
+    assert layer.fuses_mixed_step_decodes == (
+        layer.kda_decode_backend == "flashinfer" and num_spec == 0
+    )
+    if conv1d is not None:
+        triton, _ = _make_layer(model_dir, 16, "auto", num_spec=num_spec)
+        for option in ("kda_prefill_conv", "kda_decode_backend"):
+            assert getattr(layer, option) == getattr(triton, option)
+        assert layer.fuses_mixed_step_decodes == triton.fuses_mixed_step_decodes
+
+
+# (decode rows, prefill lengths, speculative tokens). The first prefill is
+# fresh, the others continue. FlashInfer's conv1d prefill handles up to 32
+# sequences in one launch variant and more in another.
+CONV1D_STEPS = {
+    "prefill": (0, [300, 40], 0),
+    "mixed": (3, [64, 5], 0),
+    "mixed_over_32_seqs": (40, [33, 7], 0),
+    "decode": (4, [], 0),
+    "spec_verify": (3, [21], 2),
+}
+CONV1D_NUM_SLOTS = 48
+
+
+def _builder_step(
+    layer: Glm5NextLinearAttention,
+    vllm_config: VllmConfig,
+    num_decodes: int,
+    prefill_lens: list[int],
+    num_spec: int,
+) -> GDNAttentionMetadata:
+    """The step's metadata from GDN's metadata builder, without prefix caching
+    and so without prefill checkpoints. Each request's `1 + num_spec` state
+    slots follow the null slot 0 and the requests before it."""
+    vllm_config.cache_config.enable_prefix_caching = False
+    device = torch.device("cuda")
+    batch = BatchSpec(
+        seq_lens=[64] * num_decodes
+        + [n + 37 * (i > 0) for i, n in enumerate(prefill_lens)],
+        query_lens=[1 + num_spec] * num_decodes + prefill_lens,
+    )
+    width = 1 + num_spec
+    common = create_common_attn_metadata(batch, 16, device)
+    common = common.replace(
+        block_table_tensor=1
+        + torch.arange(batch.batch_size * width, dtype=torch.int32, device=device).view(
+            batch.batch_size, width
+        )
+    )
+    builder = GDNAttentionMetadataBuilder(
+        MambaSpec(
+            block_size=16,
+            shapes=tuple(cache.shape[1:] for cache in layer.kv_cache),
+            dtypes=tuple(cache.dtype for cache in layer.kv_cache),
+        ),
+        [PREFIX],
+        vllm_config,
+        device,
+    )
+    kwargs: dict[str, Any] = {}
+    if num_spec:
+        kwargs["num_decode_draft_tokens_cpu"] = torch.tensor(
+            [num_spec] * num_decodes + [-1] * len(prefill_lens), dtype=torch.int32
+        )
+        kwargs["num_accepted_tokens"] = torch.tensor(
+            [1 + i % width for i in range(batch.batch_size)],
+            dtype=torch.int32,
+            device=device,
+        )
+    with set_current_vllm_config(vllm_config):
+        return builder.build(0, common, **kwargs)
+
+
+@requires_flashinfer_conv1d
+@pytest.mark.parametrize("step", list(CONV1D_STEPS))
+@torch.inference_mode()
+def test_flashinfer_conv1d_matches_triton_in_glm5next_kda_layer(
+    model_dir, workspace_init, step
+):
+    """A layer asked for FlashInfer's conv1d runs it for prefills, mixed steps,
+    decodes and draft-verify rows, matching Triton's conv1d. Both layers run
+    the recurrence on Triton."""
+    num_decodes, prefill_lens, num_spec = CONV1D_STEPS[step]
+    outputs, caches = [], []
+    for conv1d in (("triton", "triton"), ("flashinfer", "flashinfer")):
+        layer, vllm_config = _make_layer(
+            model_dir,
+            16,
+            num_spec=num_spec,
+            conv1d=conv1d,
+            num_slots=CONV1D_NUM_SLOTS,
+        )
+        # The selected prefill kernel, not the planar conv, whatever the step.
+        layer.kda_prefill_conv = "causal_conv1d"
+        meta = _builder_step(layer, vllm_config, num_decodes, prefill_lens, num_spec)
+        hidden = _hidden(meta.num_actual_tokens)
+        outputs.append(_run_layer(layer, vllm_config, meta, hidden))
+        caches.append(layer.kv_cache)
+    assert layer.conv_prefill_kernel is FlashInferConv1dPrefillKernel
+    assert layer.conv_decode_kernel is FlashInferConv1dDecodeKernel
+
+    (conv_t, state_t), (conv_f, state_f) = caches
+    torch.testing.assert_close(conv_f, conv_t, atol=0, rtol=0)
+    torch.testing.assert_close(outputs[1], outputs[0], atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(state_f, state_t, atol=6e-2, rtol=6e-2)
+
+
+@requires_flashinfer_conv1d
+@pytest.mark.parametrize("step", ["mixed", "mixed_over_32_seqs"])
+@torch.inference_mode()
+def test_flashinfer_conv1d_prefill_with_fused_decode_matches_triton(
+    model_dir, workspace_init, step
+):
+    """In a mixed step whose decodes FlashInfer's fused KDA decode runs, the
+    selected conv1d prefill kernel gets only the prefill rows, so it never
+    advances a decode row's conv state a second time: FlashInfer's conv1d
+    matches Triton's on every slot, and the null slot stays as it was."""
+    num_decodes, prefill_lens, _ = CONV1D_STEPS[step]
+    outputs, caches = [], []
+    for conv1d in (("triton", "triton"), ("flashinfer", "triton")):
+        layer, vllm_config = _make_layer(
+            model_dir, 16, "auto", conv1d=conv1d, num_slots=CONV1D_NUM_SLOTS
+        )
+        assert layer.kda_decode_backend == "flashinfer"
+        layer.kda_prefill_conv = "causal_conv1d"
+        null_slot = [cache[0].clone() for cache in layer.kv_cache]
+        meta = _builder_step(layer, vllm_config, num_decodes, prefill_lens, 0)
+        assert meta.conv1d_prefill is None
+        assert meta.conv1d_prefill_no_decodes is not None
+        hidden = _hidden(meta.num_actual_tokens)
+        outputs.append(_run_layer(layer, vllm_config, meta, hidden))
+        caches.append(layer.kv_cache)
+        for cache, before in zip(layer.kv_cache, null_slot):
+            torch.testing.assert_close(cache[0], before, atol=0, rtol=0)
+    assert layer.conv_prefill_kernel is FlashInferConv1dPrefillKernel
+
+    (conv_t, state_t), (conv_f, state_f) = caches
+    torch.testing.assert_close(conv_f, conv_t, atol=0, rtol=0)
+    torch.testing.assert_close(outputs[1], outputs[0], atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(state_f, state_t, atol=6e-2, rtol=6e-2)

@@ -14,8 +14,15 @@ import torch
 from torch import nn
 from transformers import Glm5NextConfig, Glm5NextTextConfig
 
+from tests.models.glm5next.conv1d_utils import attach_conv1d_metadata
 from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.lora.layers import ColumnParallelLinearWithLoRA
+from vllm.model_executor.layers.linear_attention.conv1d.decode.triton import (
+    TritonConv1dDecodeKernel,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.prefill.triton import (
+    TritonConv1dPrefillKernel,
+)
 from vllm.model_executor.model_loader.reload.layerwise import (
     finalize_layerwise_reload,
     initialize_layerwise_reload,
@@ -121,6 +128,8 @@ def _decode_layer(conv1d: nn.Module) -> kda.Glm5NextLinearAttention:
     layer = object.__new__(kda.Glm5NextLinearAttention)
     nn.Module.__init__(layer)
     layer.prefix = "layer.0"
+    layer.conv_prefill_kernel = TritonConv1dPrefillKernel
+    layer.conv_decode_kernel = TritonConv1dDecodeKernel
     layer.conv1d = conv1d
     layer.local_num_heads, layer.head_dim = 1, CHANNELS
     layer.local_projection_size = CHANNELS
@@ -148,6 +157,7 @@ def test_decode_reads_refitted_fused_conv(conv1d, monkeypatch):
         non_spec_query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
         non_spec_state_indices_tensor=torch.zeros(1, dtype=torch.int32),
     )
+    metadata = attach_conv1d_metadata(metadata, layer)
     monkeypatch.setattr(
         kda,
         "get_forward_context",
@@ -159,7 +169,9 @@ def test_decode_reads_refitted_fused_conv(conv1d, monkeypatch):
         seen.append(weight)
         return x
 
-    monkeypatch.setattr(kda, "causal_conv1d_update", conv_update)
+    monkeypatch.setattr(
+        TritonConv1dDecodeKernel, "_fn", staticmethod(lambda: conv_update)
+    )
     monkeypatch.setattr(
         kda, "fused_recurrent_kda", lambda **kwargs: (kwargs["out"], None)
     )

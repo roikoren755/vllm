@@ -16,6 +16,13 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
+from vllm.model_executor.layers.linear_attention.conv1d.decode.base import (
+    Conv1dDecodeKernel,
+)
+from vllm.model_executor.layers.linear_attention.conv1d.prefill.base import (
+    Conv1dPrefillKernel,
+)
+from vllm.model_executor.layers.mamba.abstract import get_mamba_num_speculative_blocks
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointMetadata,
 )
@@ -35,10 +42,6 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
     is_conv_state_dim_first,
-)
-from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
-    causal_conv1d_fn,
-    causal_conv1d_update,
 )
 from vllm.model_executor.layers.mamba.ops.gather_initial_states import (
     gather_initial_states,
@@ -208,16 +211,18 @@ def _resolve_kda_prefill_conv(
     weight_dtype: torch.dtype = torch.float32,
 ) -> str:
     """The kernel of the q|k|v short conv in chunked prefill: "causal_conv1d"
-    (`causal_conv1d_fn`) or "planar" (`causal_conv1d_planar`: dense
+    (the layer's selected conv1d prefill kernel, `--conv1d-prefill-backend`)
+    or "planar" (`causal_conv1d_planar`: dense
     q/k/v planes, width 4, CUDA only, bf16 activations with conv states in
     bf16 or, under fp32 conv weights (`weight_dtype`, the layer's), in fp32:
-    the two pairings whose conv states match `causal_conv1d_fn` exactly and
+    the two pairings whose conv states match Triton's `causal_conv1d_fn`
+    exactly and
     whose outputs are within one bf16 ulp of it, see there;
     the stock kernel casts its input to the conv-state dtype before
     multiplying and the planar kernel does not, so other pairings can round
     differently). "auto" (the
     default) takes the planar kernel on SM10x devices, where its dispatch
-    guard was calibrated, when that pairing holds, and `causal_conv1d_fn`
+    guard was calibrated, when that pairing holds, and the selected kernel
     otherwise; "planar" forces it on any CUDA device and raises if it cannot
     run. `conv` comes from `additional_config.kda_prefill_conv`."""
     if conv not in ("auto", "causal_conv1d", "planar"):
@@ -413,9 +418,38 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     num_heads: int
     conv_size: int
     kda_prefill_conv: str
+    conv_prefill_kernel: type[Conv1dPrefillKernel]
+    conv_decode_kernel: type[Conv1dDecodeKernel]
 
     def get_cache_checkpoint_alignment(self) -> int | None:
         return kda_prefill_checkpoint_alignment(self.kda_prefill_backend)
+
+    def register_warmups(self) -> None:
+        assert self.model_config is not None
+        conv_state = self.kv_cache[0]
+        if not self._conv_state_dim_first:
+            conv_state = conv_state.transpose(-1, -2)
+        # The prefill convolves the q|k|v rows of the projection; splitting off
+        # speculative rows copies the rows and the slots.
+        x_row_strides = {self.in_proj_qkvbfg_a.output_size_per_partition}
+        state_indices_strides = {1 + get_mamba_num_speculative_blocks(self.vllm_config)}
+        if self.num_spec:
+            x_row_strides.add(3 * self.local_projection_size)
+            state_indices_strides.add(1)
+        scheduler_config = self.vllm_config.scheduler_config
+        for x_row_stride in sorted(x_row_strides):
+            self.conv_prefill_kernel.register_warmup(
+                conv_state=conv_state,
+                x_row_stride=x_row_stride,
+                dtype=self.model_config.dtype,
+                weight_dtype=self.conv1d.weight.dtype,
+                bias_dtype=None,
+                width=self.conv_size,
+                activation="silu",
+                state_indices_strides=tuple(sorted(state_indices_strides)),
+                max_num_seqs=scheduler_config.max_num_seqs,
+                max_num_batched_tokens=scheduler_config.max_num_batched_tokens,
+            )
 
     def get_state_dtype(
         self,
@@ -555,6 +589,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # Process-global conv-state layout, resolved once here instead of on
         # every _forward call (it reads an env-derived flag each time).
         self._conv_state_dim_first = is_conv_state_dim_first()
+        self.vllm_config = vllm_config
+        self.select_conv1d_kernels(vllm_config, width=self.conv_size, activation="silu")
 
         additional_config = vllm_config.additional_config
         conv_state_dtype, recurrent_state_dtype = self.get_state_dtype()
@@ -588,6 +624,11 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             conv_state_dtype,
             recurrent_state_dtype,
             self.kda_lower_bound,
+        )
+        # Without speculative decoding, the fused decode runs a mixed step's
+        # decode rows, conv included (`_flashinfer_decode_rows`).
+        self.fuses_mixed_step_decodes = (
+            self.kda_decode_backend == "flashinfer" and not self.num_spec
         )
         # FlashInfer's [3, width, P] fp32 conv weight and fp32 norm weight,
         # built in process_weights_after_loading.
@@ -762,39 +803,45 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         conv_weights: torch.Tensor,
         conv_bias: torch.Tensor | None,
         conv_state: torch.Tensor,
-        cache_indices: torch.Tensor,
         attn_metadata: GDNAttentionMetadata,
+        num_fused_decodes: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """The q|k|v short conv (+ SiLU) of a chunked-prefill step, with the
-        conv-state update, as (q, k, v).
+        conv-state update, as (q, k, v) of the rows after the leading
+        `num_fused_decodes` decode rows, whose conv FlashInfer's fused decode
+        has already run.
 
         Both kernels compute the same values and update `conv_state` in
-        place for every sequence with a real slot: `cache_indices` holds the
-        slot per sequence (the step's non-spec state indices; a caller that
-        has already advanced some rows' conv state passes those rows as null
-        slots, for which neither kernel reads or writes state), the sequence
-        bounds and the history flags come from the metadata. `causal_conv1d_fn`
-        works channel-major and, transposed back, yields the merged `[T, 3P]`
-        tensor, so q, k and v are column slices of it;
-        `causal_conv1d_planar` (`kda_prefill_conv` planar, the default on
-        SM10x) returns
+        place for every sequence they convolve. The layer's selected conv1d
+        prefill kernel convolves the rows after the fused decodes, with the
+        builder's object for them (`conv1d_prefill_no_decodes` in a step with
+        fused decodes, else `conv1d_prefill`); it works channel-major and,
+        transposed back, yields the merged `[T, 3P]` tensor, so q, k and v are
+        column slices of it. `causal_conv1d_planar` (`kda_prefill_conv` planar,
+        the default on SM10x) convolves every row, with the fused decodes as
+        null slots, whose state it neither reads nor writes, and returns
         `[3, T, P]`, so each is dense and a consumer that needs contiguous
         inputs (the Triton chunk path) copies nothing.
 
         The planar kernel runs only where it pays off (`planar_conv_pays_off`:
         enough prefill tokens for the decode rows that share the step); the
-        stock kernel is the fallback. In steps with speculative rows the
+        selected kernel is the fallback. In steps with speculative rows the
         metadata builder folds plain decode rows into the prefill counts, so
         they weigh as one prefill token each here instead of six; such steps
         carry few of them.
         """
-        assert attn_metadata.non_spec_query_start_loc is not None
-        assert attn_metadata.has_initial_state is not None
         if self.kda_prefill_conv == "planar" and planar_conv_pays_off(
             attn_metadata.num_prefill_tokens,
             attn_metadata.num_decodes,
             self.local_num_heads,
         ):
+            assert attn_metadata.non_spec_query_start_loc is not None
+            assert attn_metadata.has_initial_state is not None
+            cache_indices = attn_metadata.non_spec_state_indices_tensor
+            assert cache_indices is not None
+            if num_fused_decodes:
+                cache_indices = cache_indices.clone()
+                cache_indices[:num_fused_decodes] = NULL_BLOCK_ID
             planes = causal_conv1d_planar(
                 qkv,
                 conv_weights,
@@ -805,17 +852,21 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 has_initial_state=attn_metadata.has_initial_state,
                 activation="silu",
             )
-            return planes[0], planes[1], planes[2]
-        qkv = causal_conv1d_fn(
-            qkv.transpose(0, 1),
+            q, k, v = planes[:, num_fused_decodes:]
+            return q, k, v
+        metadata = (
+            attn_metadata.conv1d_prefill_no_decodes
+            if num_fused_decodes
+            else attn_metadata.conv1d_prefill
+        )
+        assert metadata is not None
+        qkv = self.conv_prefill_kernel.forward(
+            qkv[num_fused_decodes:].transpose(0, 1),
+            conv_state,
             conv_weights,
             conv_bias,
-            activation="silu",
-            conv_states=conv_state,
-            has_initial_state=attn_metadata.has_initial_state,
-            cache_indices=cache_indices,
-            query_start_loc=attn_metadata.non_spec_query_start_loc,
-            metadata=attn_metadata,
+            "silu",
+            metadata,
         ).transpose(0, 1)
         q, k, v = qkv.split(self.local_projection_size, dim=-1)
         return q, k, v
@@ -1202,61 +1253,50 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # --- causal conv1d: spec (draft-verify) path ---
         if use_spec:
             assert spec_state_indices_tensor is not None
-            assert num_accepted_tokens is not None
-            conv_idx = spec_state_indices_tensor[:, 0][:num_spec_decodes]
-            conv_mql = spec_state_indices_tensor.size(-1)
-            qkv_spec = causal_conv1d_update(
+            assert attn_metadata_narrowed.conv1d_decode is not None
+            qkv_spec = self.conv_decode_kernel.forward(
                 qkv_spec,
                 conv_state,
                 conv_weights,
                 conv_bias,
-                activation="silu",
-                conv_state_indices=conv_idx,
-                num_accepted_tokens=num_accepted_tokens,
-                query_start_loc=spec_query_start_loc,
-                max_query_len=conv_mql,
+                "silu",
+                attn_metadata_narrowed.conv1d_decode,
+                max_query_len=spec_state_indices_tensor.size(-1),
             )
             q_spec, k_spec, v_spec = qkv_spec.split(self.local_projection_size, dim=-1)
 
         # --- causal conv1d: non-spec path (prefill or plain decode) ---
         raw_qkv_ns = qkv_ns
         q_ns = k_ns = v_ns = None
-        conv_cache_indices = non_spec_state_indices_tensor
         prefill_query_start_loc = non_spec_query_start_loc
         prefill_state_indices = non_spec_state_indices_tensor
         prefill_has_initial_state = has_initial_state
         if num_fused_decodes:
-            # Mixed step: the conv skips the decode rows FlashInfer ran (null
-            # slots) and the prefill kernel sees the builder's prefill tail.
-            assert non_spec_state_indices_tensor is not None
-            conv_cache_indices = non_spec_state_indices_tensor.clone()
-            conv_cache_indices[:num_fused_decodes] = NULL_BLOCK_ID
+            # Mixed step: the chunked prefill sees only the rows after the decode
+            # rows FlashInfer ran, with the builder's metadata for them.
             prefill_query_start_loc = attn_metadata_narrowed.prefill_query_start_loc
             prefill_state_indices = attn_metadata_narrowed.prefill_state_indices
             prefill_has_initial_state = attn_metadata_narrowed.prefill_has_initial_state
         if attn_metadata_narrowed.num_prefills > 0:
             assert qkv_ns is not None
-            assert conv_cache_indices is not None
             q_ns, k_ns, v_ns = self._prefill_conv(
                 qkv_ns,
                 conv_weights,
                 conv_bias,
                 conv_state,
-                conv_cache_indices,
                 attn_metadata_narrowed,
+                num_fused_decodes,
             )
         elif attn_metadata_narrowed.num_decodes > 0:
-            assert non_spec_state_indices_tensor is not None
-            decode_conv_indices = non_spec_state_indices_tensor[
-                : attn_metadata_narrowed.num_decodes
-            ]
-            qkv_ns = causal_conv1d_update(
+            assert attn_metadata_narrowed.conv1d_decode is not None
+            qkv_ns = self.conv_decode_kernel.forward(
                 qkv_ns,
                 conv_state,
                 conv_weights,
                 conv_bias,
-                activation="silu",
-                conv_state_indices=decode_conv_indices,
+                "silu",
+                attn_metadata_narrowed.conv1d_decode,
+                max_query_len=1,
             )
             q_ns, k_ns, v_ns = qkv_ns.split(self.local_projection_size, dim=-1)
 
@@ -1313,7 +1353,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             assert prefill_state_indices is not None
             assert prefill_has_initial_state is not None
             # Without the decode rows FlashInfer ran (none outside mixed steps).
-            q_ns, k_ns, v_ns = (t[num_fused_decodes:] for t in (q_ns, k_ns, v_ns))
             g1_ns = g1_ns[:, num_fused_decodes:]
             beta_ns = beta_ns[:, num_fused_decodes:]
             q_p, k_p, v_p = _rearr(q_ns), _rearr(k_ns), _rearr(v_ns)
